@@ -393,6 +393,10 @@ int axon_run_hooks(const axon_config_t *cfg, const char *manifest_file, const ch
                 hook_rc = axon_in_target(root, cmd_argv, stdin_data, stdin_len);
                 free(stdin_data);
 
+                if (hook_rc == 0 && action.exec && strstr(action.exec, "update-mime-database") != NULL) {
+                    axon_set_mime_updated(true);
+                }
+
                 for (int c = 0; c < cmd_argc; c++) free(cmd_argv[c]);
                 free(cmd_argv);
             }

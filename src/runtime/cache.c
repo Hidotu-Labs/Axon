@@ -9,7 +9,53 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static bool g_mime_updated_in_tx = false;
+
+void axon_set_mime_updated(bool updated) {
+    g_mime_updated_in_tx = updated;
+}
+
+bool axon_get_mime_updated(void) {
+    return g_mime_updated_in_tx;
+}
+
+bool axon_path_is_mime(const char *path) {
+    if (!path) return false;
+    while (*path == '/' || (*path == '.' && *(path + 1) == '/')) path++;
+    if (strncmp(path, "usr/share/mime/", 15) == 0) {
+        return path[15] != '\0';
+    }
+    if (strncmp(path, "share/mime/", 11) == 0) {
+        return path[11] != '\0';
+    }
+    return false;
+}
+
+int axon_update_mime_database(const axon_config_t *cfg) {
+    if (axon_get_mime_updated()) {
+        return 0;
+    }
+
+    const char *root = (cfg && cfg->root_dir && *cfg->root_dir) ? cfg->root_dir : "/";
+    char tool_path[1024];
+    axon_target_path(root, "usr/bin/update-mime-database", tool_path, sizeof(tool_path));
+    if (access(tool_path, X_OK) != 0) return 0;
+
+    char req_path[1024];
+    axon_target_path(root, "usr/share/mime", req_path, sizeof(req_path));
+    struct stat st;
+    if (stat(req_path, &st) != 0 || !S_ISDIR(st.st_mode)) return 0;
+
+    char *const argv[] = {"/usr/bin/update-mime-database", "/usr/share/mime", NULL};
+    int rc = axon_in_target(root, argv, NULL, 0);
+    if (rc == 0) {
+        axon_set_mime_updated(true);
+    }
+    return rc;
+}
+
 int axon_regenerate_caches(const axon_config_t *cfg) {
+    axon_set_mime_updated(false);
     const char *root = (cfg && cfg->root_dir && *cfg->root_dir) ? cfg->root_dir : "/";
     struct {
         const char *tool;

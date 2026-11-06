@@ -3,6 +3,7 @@
 #endif
 #include "axon/database.h"
 #include "axon/repository.h"
+#include "runtime/runtime.h"
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -367,7 +368,8 @@ int axon_db_record_install(const axon_config_t *cfg, const axon_package_t *pkg, 
     return 0;
 }
 
-int axon_db_remove_package(const axon_config_t *cfg, const char *pkgname) {
+int axon_db_remove_package_ext(const axon_config_t *cfg, const char *pkgname, bool *out_mime_touched) {
+    if (out_mime_touched) *out_mime_touched = false;
     if (!cfg || !cfg->db_path || !pkgname) return -1;
 
     /* Never remove protected system packages on the host filesystem */
@@ -437,6 +439,10 @@ int axon_db_remove_package(const axon_config_t *cfg, const char *pkgname) {
             }
             if (!in_files || line[0] == '\0') continue;
 
+            if (out_mime_touched && axon_path_is_mime(line)) {
+                *out_mime_touched = true;
+            }
+
             /* Never unlink critical system files under any circumstances */
             if (axon_is_critical_file(line)) {
                 continue;
@@ -488,6 +494,10 @@ int axon_db_remove_package(const axon_config_t *cfg, const char *pkgname) {
     rmdir(target_pkg_dir);
 
     return 0;
+}
+
+int axon_db_remove_package(const axon_config_t *cfg, const char *pkgname) {
+    return axon_db_remove_package_ext(cfg, pkgname, NULL);
 }
 
 int axon_db_migrate_legacy(const axon_config_t *cfg) {

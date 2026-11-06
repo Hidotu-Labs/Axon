@@ -1,6 +1,7 @@
 #include "cli.h"
 #include "axon/database.h"
 #include "axon/color.h"
+#include "runtime/runtime.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -139,6 +140,9 @@ int cmd_remove(int argc, char **argv, const axon_config_t *cfg) {
         printf("\n");
     }
 
+    axon_set_mime_updated(false);
+    bool mime_touched = false;
+
     for (size_t i = 0; i < to_remove_count; i++) {
         const char *pkgname = to_remove[i];
 
@@ -149,8 +153,12 @@ int cmd_remove(int argc, char **argv, const axon_config_t *cfg) {
             printf(":: Removing package %s...\n", pkgname);
         }
 
-        int rc = axon_db_remove_package(&local_cfg, pkgname);
+        bool pkg_mime_touched = false;
+        int rc = axon_db_remove_package_ext(&local_cfg, pkgname, &pkg_mime_touched);
         if (rc == 0) {
+            if (pkg_mime_touched) {
+                mime_touched = true;
+            }
             if (cfg->color) {
                 printf("%s==>%s %sSuccessfully removed %s%s%s\n",
                        ANSI_BOLD_GREEN, ANSI_RESET, ANSI_BOLD,
@@ -167,6 +175,10 @@ int cmd_remove(int argc, char **argv, const axon_config_t *cfg) {
             }
             overall_status = 1;
         }
+    }
+
+    if (mime_touched) {
+        axon_update_mime_database(&local_cfg);
     }
 
     free(to_remove);

@@ -5,6 +5,7 @@
 #include "axon/database.h"
 #include "axon/lifecycle.h"
 #include "axon/color.h"
+#include "runtime/runtime.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -367,6 +368,9 @@ int cmd_get(int argc, char **argv, const axon_config_t *cfg) {
     }
 
     /* Phase 3: Extract, install, and record in local database */
+    axon_set_mime_updated(false);
+    bool mime_touched = false;
+
     for (size_t i = 0; i < to_install->count; i++) {
         axon_package_t *pkg = to_install->packages[i];
         char *archive_path = downloaded_paths[i];
@@ -404,6 +408,12 @@ int cmd_get(int argc, char **argv, const axon_config_t *cfg) {
             goto finish_transaction;
         }
 
+        for (size_t f = 0; f < file_count; f++) {
+            if (installed_files[f] && axon_path_is_mime(installed_files[f])) {
+                mime_touched = true;
+            }
+        }
+
         /* Never report success if package metadata could not be recorded. */
         int record_rc = axon_db_record_install(&local_cfg, pkg, (const char **)installed_files, file_count);
 
@@ -430,6 +440,10 @@ int cmd_get(int argc, char **argv, const axon_config_t *cfg) {
 
     if (!no_hooks && axon_hooks(&local_cfg, to_install, downloaded_paths, "PostTransaction", &hook_manifest) != 0)
         overall_status = 1;
+
+    if (overall_status == 0 && mime_touched) {
+        axon_update_mime_database(&local_cfg);
+    }
 
 finish_transaction:
     if (hook_manifest) { unlink(hook_manifest); free(hook_manifest); }

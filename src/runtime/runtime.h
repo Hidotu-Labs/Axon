@@ -22,6 +22,12 @@ int axon_run_hooks(const axon_config_t *cfg, const char *manifest_file, const ch
 /* Cache regenerator (ldconfig, fc-cache, icon caches, etc.) */
 int axon_regenerate_caches(const axon_config_t *cfg);
 
+/* MIME database updater */
+bool axon_path_is_mime(const char *path);
+int axon_update_mime_database(const axon_config_t *cfg);
+void axon_set_mime_updated(bool updated);
+bool axon_get_mime_updated(void);
+
 #ifdef __cplusplus
 }
 #endif

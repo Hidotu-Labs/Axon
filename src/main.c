@@ -53,8 +53,10 @@ static void print_usage(const char *prog, bool color) {
                ANSI_BOLD_CYAN, ANSI_RESET, ANSI_BOLD_GREEN, ANSI_RESET);
         printf("    %saxon%s %supg%s                            upgrade installed packages\n",
                ANSI_BOLD_CYAN, ANSI_RESET, ANSI_BOLD_GREEN, ANSI_RESET);
-        printf("    %saxon%s %sinfo%s [%soptions%s] %s<package...>%s    view detailed package metadata\n\n",
+        printf("    %saxon%s %sinfo%s [%soptions%s] %s<package...>%s    view detailed package metadata\n",
                ANSI_BOLD_CYAN, ANSI_RESET, ANSI_BOLD_GREEN, ANSI_RESET, ANSI_YELLOW, ANSI_RESET, ANSI_BOLD_WHITE, ANSI_RESET);
+        printf("    %saxon%s %scache%s                          regenerate system caches (ldconfig, mime, fonts, icons, schemas)\n\n",
+               ANSI_BOLD_CYAN, ANSI_RESET, ANSI_BOLD_GREEN, ANSI_RESET);
         printf("%soptions:%s\n", ANSI_BOLD_BLUE, ANSI_RESET);
         printf("    %s-i, --info%s         view package details (with look)\n", ANSI_BOLD_CYAN, ANSI_RESET);
         printf("    %s--color%s            force colored output\n", ANSI_BOLD_CYAN, ANSI_RESET);
@@ -73,7 +75,8 @@ static void print_usage(const char *prog, bool color) {
         printf("    axon rm   [options] <package...>    remove packages from the system\n");
         printf("    axon upd                            synchronize repository databases\n");
         printf("    axon upg                            upgrade installed packages\n");
-        printf("    axon info [options] <package...>    view detailed package metadata\n\n");
+        printf("    axon info [options] <package...>    view detailed package metadata\n");
+        printf("    axon cache                          regenerate system caches (ldconfig, mime, fonts, icons, schemas)\n\n");
         printf("options:\n");
         printf("    -i, --info         view package details (with look)\n");
         printf("    --color            force colored output\n");

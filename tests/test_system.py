@@ -146,14 +146,46 @@ post_install() { printf 'post:%s\\n' "$1" >> /events; }
 
     def test_caches_execute_target_tools(self):
         self.shell()
-        for name in ('ldconfig', 'fc-cache', 'gtk-update-icon-cache', 'glib-compile-schemas'):
+        for name in ('ldconfig', 'fc-cache', 'gtk-update-icon-cache', 'glib-compile-schemas', 'update-mime-database'):
             self.write('usr/bin/' + name, '#!/bin/bash\nprintf "%s\\n" "$0 $*" >> /cache-events\n', 0o755)
         self.write('usr/share/icons/hicolor/index.theme', '[Icon Theme]\nName=hicolor\n')
         (self.root / 'usr/share/glib-2.0/schemas').mkdir(parents=True)
+        (self.root / 'usr/share/mime').mkdir(parents=True)
         self.run_axon('cache')
         events = (self.root / 'cache-events').read_text()
         self.assertIn('gtk-update-icon-cache -f -t /usr/share/icons/hicolor', events)
         self.assertIn('glib-compile-schemas /usr/share/glib-2.0/schemas', events)
+        self.assertIn('update-mime-database /usr/share/mime', events)
+
+    def test_mime_database_auto_updated_on_install_and_remove(self):
+        self.shell()
+        self.write('usr/bin/update-mime-database', '#!/bin/bash\nprintf "%s\\n" "$0 $*" >> /mime-events\n', 0o755)
+        (self.root / 'usr/share/mime').mkdir(parents=True, exist_ok=True)
+
+        # 1. Package without mime files should NOT trigger update-mime-database
+        self.package('plain-pkg', {'usr/share/plain-file': 'hello'})
+        self.run_axon('get', '--noconfirm', 'plain-pkg')
+        self.assertFalse((self.root / 'mime-events').exists())
+
+        # 2. Package touching usr/share/mime/ SHOULD trigger update-mime-database
+        self.package('mime-pkg', {'usr/share/mime/packages/custom.xml': '<mime-info/>'})
+        self.run_axon('get', '--noconfirm', 'mime-pkg')
+        self.assertTrue((self.root / 'mime-events').exists())
+        events = (self.root / 'mime-events').read_text()
+        self.assertIn('update-mime-database /usr/share/mime', events)
+
+        # Clear events
+        (self.root / 'mime-events').unlink()
+
+        # 3. Removing plain-pkg should NOT trigger update-mime-database
+        self.run_axon('rm', '--noconfirm', 'plain-pkg')
+        self.assertFalse((self.root / 'mime-events').exists())
+
+        # 4. Removing mime-pkg SHOULD trigger update-mime-database
+        self.run_axon('rm', '--noconfirm', 'mime-pkg')
+        self.assertTrue((self.root / 'mime-events').exists())
+        events = (self.root / 'mime-events').read_text()
+        self.assertIn('update-mime-database /usr/share/mime', events)
 
     def test_pacman_interoperability_and_file_ownership(self):
         # Create package with file
