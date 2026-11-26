@@ -278,6 +278,71 @@ int axon_db_list_installed(const axon_config_t *cfg, axon_pkg_list_t *list) {
     return a == 0 || b == 0 ? 0 : -1;
 }
 
+static void remove_old_pkg_db_dirs(const char *local_dir, const char *pkgname, const char *keep_dirname) {
+    if (!local_dir || !pkgname || !keep_dirname) return;
+
+    DIR *dir = opendir(local_dir);
+    if (!dir) return;
+
+    size_t name_len = strlen(pkgname);
+    struct dirent *de;
+
+    while ((de = readdir(dir)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        if (strcmp(de->d_name, "ALPM_DB_VERSION") == 0) continue;
+        if (strcmp(de->d_name, keep_dirname) == 0) continue;
+        if (strncmp(de->d_name, pkgname, name_len) != 0 || de->d_name[name_len] != '-') continue;
+
+        char old_dir[1024];
+        int n = snprintf(old_dir, sizeof(old_dir), "%s/%s", local_dir, de->d_name);
+        if (n < 0 || (size_t)n >= sizeof(old_dir)) continue;
+
+        struct stat st;
+        if (stat(old_dir, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+
+        char desc_path[1280];
+        snprintf(desc_path, sizeof(desc_path), "%s/desc", old_dir);
+        FILE *dfp = fopen(desc_path, "r");
+        if (!dfp) continue;
+
+        bool exact_match = false;
+        char line[512];
+        bool in_name = false;
+        while (fgets(line, sizeof(line), dfp)) {
+            size_t l = strlen(line);
+            while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == '\n')) line[--l] = '\0';
+            if (strcmp(line, "%NAME%") == 0) {
+                in_name = true;
+                continue;
+            }
+            if (in_name) {
+                if (line[0] != '\0') {
+                    exact_match = (strcmp(line, pkgname) == 0);
+                    break;
+                }
+            }
+        }
+        fclose(dfp);
+        if (!exact_match) continue;
+
+        DIR *odir = opendir(old_dir);
+        if (!odir) continue;
+        struct dirent *ode;
+        while ((ode = readdir(odir)) != NULL) {
+            if (strcmp(ode->d_name, ".") == 0 || strcmp(ode->d_name, "..") == 0) continue;
+            char entry_path[1536];
+            int en = snprintf(entry_path, sizeof(entry_path), "%s/%s", old_dir, ode->d_name);
+            if (en >= 0 && (size_t)en < sizeof(entry_path)) {
+                unlink(entry_path);
+            }
+        }
+        closedir(odir);
+        rmdir(old_dir);
+    }
+
+    closedir(dir);
+}
+
 int axon_db_record_install(const axon_config_t *cfg, const axon_package_t *pkg, const char **files, size_t file_count) {
     if (!cfg || !cfg->db_path || !pkg || !pkg->name || !pkg->version) return -1;
 
@@ -302,8 +367,11 @@ int axon_db_record_install(const axon_config_t *cfg, const axon_package_t *pkg, 
         snprintf(full_version, sizeof(full_version), "%s-1", pkg->version);
     }
 
+    char keep_dirname[512];
+    snprintf(keep_dirname, sizeof(keep_dirname), "%s-%s", pkg->name, full_version);
+
     char pkg_dir[1024];
-    snprintf(pkg_dir, sizeof(pkg_dir), "%s/%s-%s", local_dir, pkg->name, full_version);
+    snprintf(pkg_dir, sizeof(pkg_dir), "%s/%s", local_dir, keep_dirname);
     if (axon_mkdir_p(pkg_dir, 0755) != 0) return -1;
 
     /* Write desc file */
@@ -364,6 +432,8 @@ int axon_db_record_install(const axon_config_t *cfg, const axon_package_t *pkg, 
         int write_error = ferror(ffp);
         if (fclose(ffp) != 0 || write_error) return -1;
     }
+
+    remove_old_pkg_db_dirs(local_dir, pkg->name, keep_dirname);
 
     return 0;
 }

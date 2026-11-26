@@ -1,4 +1,5 @@
 """Offline regression tests for native lifecycle and rootfs operations."""
+import hashlib
 import http.server
 import importlib.util
 import io
@@ -275,6 +276,104 @@ post_install() { printf 'post:%s\\n' "$1" >> /events; }
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_manifest_empty_depends_sha256_verification(self):
+        good_archive = self.cache / 'sha-ok.tar'
+        with tarfile.open(good_archive, 'w') as tar:
+            payload = b'valid-payload'
+            entry = tarfile.TarInfo('usr/share/sha-ok')
+            entry.size = len(payload)
+            entry.mode = 0o644
+            tar.addfile(entry, io.BytesIO(payload))
+        good_sha = hashlib.sha256(good_archive.read_bytes()).hexdigest()
+
+        bad_archive = self.cache / 'sha-bad.tar'
+        with tarfile.open(bad_archive, 'w') as tar:
+            payload = b'tampered-payload'
+            entry = tarfile.TarInfo('usr/share/sha-bad')
+            entry.size = len(payload)
+            entry.mode = 0o644
+            tar.addfile(entry, io.BytesIO(payload))
+        wrong_sha = '0' * 64
+
+        with self.manifest.open('a') as stream:
+            stream.write(
+                f'sha-ok|1.0|{good_archive.stat().st_size}|https://invalid.example/{good_archive.name}|fixture||{good_sha}\n'
+            )
+            stream.write(
+                f'sha-bad|1.0|{bad_archive.stat().st_size}|https://invalid.example/{bad_archive.name}|fixture||{wrong_sha}\n'
+            )
+
+        self.run_axon('get', '--noconfirm', 'sha-ok')
+        self.assertEqual((self.root / 'usr/share/sha-ok').read_text(), 'valid-payload')
+
+        bad_res = self.run_axon('get', '--noconfirm', 'sha-bad', success=False)
+        self.assertIn('SHA-256 checksum mismatch', bad_res.stderr)
+        self.assertFalse((self.root / 'usr/share/sha-bad').exists())
+        self.assertFalse(bad_archive.exists())
+
+    def test_upgrade_replaces_files_cleans_old_db_and_runs_dual_trigger_hook(self):
+        self.shell()
+        self.write(
+            'usr/share/libalpm/hooks/90-kernel-test.hook',
+            '[Trigger]\nType = Path\nOperation = Install\nTarget = usr/lib/avoryos/kernel\n\n'
+            '[Trigger]\nType = Path\nOperation = Upgrade\nTarget = usr/lib/avoryos/kernel\n\n'
+            '[Action]\nWhen = PostTransaction\nExec = /bin/bash -c \'printf "hook:%s\\n" "$(</usr/lib/avoryos/kernel)" >> /events\'\n',
+        )
+
+        script = (
+            'post_install() { printf "post_install:%s\\n" "$1" >> /events; }\n'
+            'post_upgrade() { printf "post_upgrade:%s\\n" "$1" >> /events; }\n'
+        )
+
+        def write_pkg(ver, kernel_bytes, sha_override=None):
+            archive = self.cache / f'kernel-demo-{ver}.tar'
+            with tarfile.open(archive, 'w') as tar:
+                for path, data in (
+                    ('.INSTALL', script.encode()),
+                    ('usr/lib/avoryos/kernel', kernel_bytes),
+                ):
+                    entry = tarfile.TarInfo(path)
+                    entry.size = len(data)
+                    entry.mode = 0o644
+                    tar.addfile(entry, io.BytesIO(data))
+            sha = sha_override or hashlib.sha256(archive.read_bytes()).hexdigest()
+            self.manifest.write_text(
+                f'kernel-demo|{ver}|{archive.stat().st_size}|https://invalid.example/{archive.name}|fixture||{sha}\n'
+            )
+
+        write_pkg('1.0.0', b'kernel-v1')
+        self.run_axon('get', '--noconfirm', 'kernel-demo')
+        self.assertEqual((self.root / 'usr/lib/avoryos/kernel').read_bytes(), b'kernel-v1')
+        self.assertTrue((self.root / 'var/lib/pacman/local/kernel-demo-1.0.0-1/desc').is_file())
+        events = (self.root / 'events').read_text()
+        self.assertIn('post_install:1.0.0', events)
+        self.assertIn('hook:kernel-v1', events)
+
+        write_pkg('2.0.0', b'kernel-v2')
+        chk = self.run_axon('upg', '--check', 'kernel-demo')
+        self.assertIn('1.0.0-1 -> 2.0.0', chk.stdout)
+        self.assertEqual((self.root / 'usr/lib/avoryos/kernel').read_bytes(), b'kernel-v1')
+
+        self.run_axon('upg', '--noconfirm', 'kernel-demo')
+        self.assertEqual((self.root / 'usr/lib/avoryos/kernel').read_bytes(), b'kernel-v2')
+        self.assertFalse((self.root / 'var/lib/pacman/local/kernel-demo-1.0.0-1').exists())
+        self.assertTrue((self.root / 'var/lib/pacman/local/kernel-demo-2.0.0-1/desc').is_file())
+        events = (self.root / 'events').read_text()
+        self.assertIn('post_upgrade:2.0.0', events)
+        self.assertIn('hook:kernel-v2', events)
+
+        # Already up to date
+        up_to_date = self.run_axon('upg', '--noconfirm', 'kernel-demo')
+        self.assertIn('All packages are up to date.', up_to_date.stdout)
+
+        # Tampered v3 upgrade must fail before touching disk or DB
+        write_pkg('3.0.0', b'kernel-v3', sha_override='f' * 64)
+        bad_upg = self.run_axon('upg', '--noconfirm', 'kernel-demo', success=False)
+        self.assertIn('SHA-256 checksum mismatch', bad_upg.stderr)
+        self.assertEqual((self.root / 'usr/lib/avoryos/kernel').read_bytes(), b'kernel-v2')
+        self.assertTrue((self.root / 'var/lib/pacman/local/kernel-demo-2.0.0-1/desc').is_file())
+        self.assertFalse((self.root / 'var/lib/pacman/local/kernel-demo-3.0.0-1').exists())
 
 
 if __name__ == '__main__':

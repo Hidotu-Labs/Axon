@@ -295,6 +295,33 @@ int cmd_get(int argc, char **argv, const axon_config_t *cfg) {
         return 1;
     }
 
+    /* Phase 1b: Verify SHA-256 checksums before conflict checks or extraction */
+    for (size_t i = 0; i < to_install->count; i++) {
+        axon_package_t *pkg = to_install->packages[i];
+        if (!pkg || !pkg->sha256sum || !*pkg->sha256sum || !downloaded_paths[i]) continue;
+        if (axon_verify_checksum(downloaded_paths[i], pkg->sha256sum) != 0) {
+            if (cfg->color) {
+                fprintf(stderr, "%serror:%s SHA-256 checksum mismatch for %s%s%s (%s)\n",
+                        ANSI_BOLD_RED, ANSI_RESET, ANSI_BOLD_WHITE,
+                        pkg->name ? pkg->name : "package", ANSI_RESET, downloaded_paths[i]);
+            } else {
+                fprintf(stderr, "error: SHA-256 checksum mismatch for %s (%s)\n",
+                        pkg->name ? pkg->name : "package", downloaded_paths[i]);
+            }
+            unlink(downloaded_paths[i]);
+            if (!keep_cache) {
+                for (size_t j = 0; j < to_install->count; j++) {
+                    if (downloaded_paths[j]) unlink(downloaded_paths[j]);
+                }
+            }
+            for (size_t j = 0; j < to_install->count; j++) free(downloaded_paths[j]);
+            free(downloaded_paths);
+            axon_pkg_list_free(to_install);
+            axon_repo_mgr_free(&mgr);
+            return 1;
+        }
+    }
+
     /* Phase 2: Pre-Commit Conflict Checking across all downloaded packages */
     if (overwrite) {
         if (cfg->color) {

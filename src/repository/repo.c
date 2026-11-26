@@ -86,16 +86,18 @@ static axon_package_t *parse_manifest_line(const char *line, const char *repo_na
     }
 
     /* Expected format: name|version|size|url|desc|[depends]|[sha256] */
-    char *tokens[8];
+    char *tokens[8] = {0};
     int count = 0;
-    char *saveptr = NULL;
-    char *tok = strtok_r(p, "|", &saveptr);
-    while (tok && count < 8) {
-        tokens[count++] = tok;
-        tok = strtok_r(NULL, "|", &saveptr);
+    char *cur = p;
+    while (cur && count < 8) {
+        tokens[count++] = cur;
+        char *sep = strchr(cur, '|');
+        if (!sep) break;
+        *sep = '\0';
+        cur = sep + 1;
     }
 
-    if (count < 4) return NULL;
+    if (count < 4 || !tokens[0][0] || !tokens[1][0] || !tokens[3][0]) return NULL;
 
     const char *name = tokens[0];
     const char *version = tokens[1];

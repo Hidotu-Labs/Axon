@@ -79,7 +79,8 @@ int axon_hooks(const axon_config_t *cfg, const axon_pkg_list_t *packages,
     int rc = 0;
     for (size_t i = 0; i < packages->count && !rc; i++) {
         const axon_package_t *pkg = packages->packages[i];
-        fprintf(manifest, "Package\tInstall\t%s\t%s\n", pkg->name, pkg->version);
+        const char *pkg_op = axon_db_is_installed(cfg, pkg->name) ? "Upgrade" : "Install";
+        fprintf(manifest, "Package\t%s\t%s\t%s\n", pkg_op, pkg->name, pkg->version);
         struct archive *a = archive_read_new();
         archive_read_support_filter_all(a); archive_read_support_format_all(a);
         if (archive_read_open_filename(a, archives[i], 65536) != ARCHIVE_OK) rc = -1;
