@@ -23,7 +23,13 @@ static int package_matches_query(const axon_package_t *pkg, const char *query) {
     return 0;
 }
 
-int axon_arch_search_db(const char *db_path, const char *repo_name, const char *query, axon_pkg_list_t *results) {
+static bool path_matches_package(const char *pathname, const char *name) {
+    size_t len = strlen(name);
+    return strncmp(pathname, name, len) == 0 && pathname[len] == '-';
+}
+
+static int search_db(const char *db_path, const char *repo_name, const char *query,
+                     axon_pkg_list_t *results, bool exact_entries_only) {
     if (!db_path || !repo_name || !results) return -1;
 
     struct stat st;
@@ -61,10 +67,9 @@ int axon_arch_search_db(const char *db_path, const char *repo_name, const char *
                         pkg->repo = strdup(repo_name);
                         pkg->is_arch = true;
 
-                        if (package_matches_query(pkg, query)) {
-                            axon_pkg_list_add(results, pkg);
-                            continue;
-                        }
+                        if ((!exact_entries_only || (pkg->name && path_matches_package(pathname, pkg->name))) &&
+                            package_matches_query(pkg, query) &&
+                            axon_pkg_list_add(results, pkg) == 0) continue;
                     }
                     axon_package_free(pkg);
                 }
@@ -78,6 +83,11 @@ int axon_arch_search_db(const char *db_path, const char *repo_name, const char *
     archive_read_close(a);
     archive_read_free(a);
     return 0;
+}
+
+int axon_arch_search_db(const char *db_path, const char *repo_name, const char *query,
+                        axon_pkg_list_t *results) {
+    return search_db(db_path, repo_name, query, results, false);
 }
 
 static const char *get_arch_sync_dir(const axon_config_t *cfg) {
@@ -115,7 +125,8 @@ static const char *get_arch_sync_dir(const axon_config_t *cfg) {
     return NULL;
 }
 
-int axon_arch_search_all(const axon_config_t *cfg, const char *query, axon_pkg_list_t *results) {
+static int search_all(const axon_config_t *cfg, const char *query, axon_pkg_list_t *results,
+                      bool exact_entries_only) {
     const char *sync_dir = get_arch_sync_dir(cfg);
     if (!sync_dir) {
         return -1;
@@ -132,7 +143,7 @@ int axon_arch_search_all(const axon_config_t *cfg, const char *query, axon_pkg_l
         snprintf(db_path, sizeof(db_path), "%s/%s.db", sync_dir, priority_repos[p]);
         struct stat st;
         if (stat(db_path, &st) == 0) {
-            axon_arch_search_db(db_path, priority_repos[p], query, results);
+            search_db(db_path, priority_repos[p], query, results, exact_entries_only);
         }
     }
 
@@ -159,12 +170,20 @@ int axon_arch_search_all(const axon_config_t *cfg, const char *query, axon_pkg_l
 
             char db_path[512];
             snprintf(db_path, sizeof(db_path), "%s/%s", sync_dir, de->d_name);
-            axon_arch_search_db(db_path, repo_name, query, results);
+            search_db(db_path, repo_name, query, results, exact_entries_only);
         }
     }
 
     closedir(dir);
     return 0;
+}
+
+int axon_arch_search_all(const axon_config_t *cfg, const char *query, axon_pkg_list_t *results) {
+    return search_all(cfg, query, results, false);
+}
+
+int axon_arch_list_exact(const axon_config_t *cfg, axon_pkg_list_t *results) {
+    return search_all(cfg, NULL, results, true);
 }
 
 static axon_package_t *axon_arch_find_in_db(const char *db_path, const char *repo_name, const char *pkgname) {
@@ -184,7 +203,6 @@ static axon_package_t *axon_arch_find_in_db(const char *db_path, const char *rep
         return NULL;
     }
 
-    size_t pkglen = strlen(pkgname);
     struct archive_entry *entry;
     axon_package_t *found = NULL;
     char *desc_buf = malloc(65536);
@@ -195,7 +213,7 @@ static axon_package_t *axon_arch_find_in_db(const char *db_path, const char *rep
 
     while (archive_read_next_header(a, &entry) == ARCHIVE_OK) {
         const char *pathname = archive_entry_pathname(entry);
-        if (pathname && strncmp(pathname, pkgname, pkglen) == 0 && pathname[pkglen] == '-' && strstr(pathname, "/desc")) {
+        if (pathname && path_matches_package(pathname, pkgname) && strstr(pathname, "/desc")) {
             la_ssize_t size = archive_read_data(a, desc_buf, 65535);
             if (size > 0) {
                 desc_buf[size] = '\0';

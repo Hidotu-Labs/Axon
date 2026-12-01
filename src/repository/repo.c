@@ -5,6 +5,7 @@
 #include "axon/color.h"
 #include <dirent.h>
 #include <errno.h>
+#include <search.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -167,11 +168,7 @@ int axon_custom_repo_search(const axon_config_t *cfg, const axon_repo_t *repo, c
             else if (pkg->desc && strcasestr(pkg->desc, query)) match = true;
         }
 
-        if (match) {
-            axon_pkg_list_add(results, pkg);
-        } else {
-            axon_package_free(pkg);
-        }
+        if (!match || axon_pkg_list_add(results, pkg) != 0) axon_package_free(pkg);
     }
 
     fclose(fp);
@@ -236,6 +233,54 @@ axon_package_t *axon_repo_find(axon_repo_mgr_t *mgr, const char *pkgname) {
 
     /* 2. Fallback to Arch Linux repositories */
     return axon_arch_find_pkg(cfg, pkgname);
+}
+
+struct axon_repo_index {
+    axon_pkg_list_t *packages;
+    struct hsearch_data by_name;
+};
+
+void axon_repo_index_free(axon_repo_index_t *index) {
+    if (!index) return;
+    hdestroy_r(&index->by_name);
+    axon_pkg_list_free(index->packages);
+    free(index);
+}
+
+axon_repo_index_t *axon_repo_index_new(axon_repo_mgr_t *mgr) {
+    axon_repo_index_t *index = calloc(1, sizeof(*index));
+    if (!index) return NULL;
+    index->packages = axon_pkg_list_new();
+    if (!index->packages) {
+        free(index);
+        return NULL;
+    }
+
+    for (size_t i = 0; i < mgr->count; i++) {
+        if (!mgr->repos[i].is_arch)
+            axon_custom_repo_search(mgr->cfg, &mgr->repos[i], NULL, index->packages);
+    }
+    axon_arch_list_exact(mgr->cfg, index->packages);
+
+    if (!hcreate_r(index->packages->count + 1, &index->by_name)) {
+        axon_repo_index_free(index);
+        return NULL;
+    }
+    for (size_t i = 0; i < index->packages->count; i++) {
+        axon_package_t *pkg = index->packages->packages[i];
+        ENTRY *entry;
+        /* ENTER leaves the first package for each name in place. */
+        if (pkg->name && !hsearch_r((ENTRY){pkg->name, pkg}, ENTER, &entry, &index->by_name)) {
+            axon_repo_index_free(index);
+            return NULL;
+        }
+    }
+    return index;
+}
+
+const axon_package_t *axon_repo_index_find(axon_repo_index_t *index, const char *name) {
+    ENTRY *entry;
+    return hsearch_r((ENTRY){(char *)name, NULL}, FIND, &entry, &index->by_name) ? entry->data : NULL;
 }
 
 static void add_mirror(char ***mirrors, size_t *count, const char *url) {

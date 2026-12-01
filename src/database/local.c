@@ -231,9 +231,12 @@ static int list_installed_dir(const char *db_dir, axon_pkg_list_t *list) {
                 buf[read_bytes] = '\0';
                 axon_package_t *pkg = axon_package_new();
                 if (pkg) {
-                    axon_package_parse_desc(pkg, buf);
-                    pkg->repo = strdup("local");
-                    axon_pkg_list_add(list, pkg);
+                    if (axon_package_parse_desc(pkg, buf) != 0 || !pkg->name) {
+                        axon_package_free(pkg);
+                    } else {
+                        pkg->repo = strdup("local");
+                        if (axon_pkg_list_add(list, pkg) != 0) axon_package_free(pkg);
+                    }
                 }
                 free(buf);
             }

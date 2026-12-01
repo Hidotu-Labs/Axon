@@ -19,7 +19,8 @@ typedef struct {
 
 typedef struct {
     char type[32];
-    char op[32];
+    char ops[8][32];
+    size_t op_count;
     char **targets;
     size_t target_count;
 } hook_trigger_t;
@@ -252,7 +253,16 @@ int axon_run_hooks(const axon_config_t *cfg, const char *manifest_file, const ch
                     if (strcasecmp(val, "File") == 0) snprintf(trig->type, sizeof(trig->type), "Path");
                     else snprintf(trig->type, sizeof(trig->type), "%s", val);
                 } else if (strcasecmp(key, "Operation") == 0) {
-                    snprintf(trig->op, sizeof(trig->op), "%s", val);
+                    bool seen = false;
+                    for (size_t o = 0; o < trig->op_count; o++) {
+                        if (strcmp(trig->ops[o], val) == 0) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen && trig->op_count < sizeof(trig->ops) / sizeof(trig->ops[0])) {
+                        snprintf(trig->ops[trig->op_count++], sizeof(trig->ops[0]), "%s", val);
+                    }
                 } else if (strcasecmp(key, "Target") == 0) {
                     char **nt = realloc(trig->targets, sizeof(char *) * (trig->target_count + 1));
                     if (nt) {
@@ -311,7 +321,14 @@ int axon_run_hooks(const axon_config_t *cfg, const char *manifest_file, const ch
             hook_trigger_t *trig = &triggers[t];
             for (size_t r = 0; r < record_count; r++) {
                 if (strcmp(records[r].type, trig->type) != 0) continue;
-                if (strcmp(records[r].op, trig->op) != 0) continue;
+                bool op_matched = false;
+                for (size_t o = 0; o < trig->op_count; o++) {
+                    if (strcmp(records[r].op, trig->ops[o]) == 0) {
+                        op_matched = true;
+                        break;
+                    }
+                }
+                if (!op_matched) continue;
 
                 /* Evaluate patterns */
                 bool selected = false;

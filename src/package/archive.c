@@ -1,5 +1,6 @@
 #include "axon/package.h"
 #include "axon/database.h"
+#include "axon/lifecycle.h"
 #include <archive.h>
 #include <archive_entry.h>
 #include <stdio.h>
@@ -82,16 +83,20 @@ static bool is_config_file(const char *rel_path) {
     return (strncmp(rel_path, "etc/", 4) == 0);
 }
 
-int axon_archive_check_conflicts(const char *archive_path, const char *dest_dir, const char *pkgname, const void *cfg, char ***conflicts, size_t *out_count) {
+int axon_archive_check_conflicts_indexed(const char *archive_path, const char *dest_dir,
+                                       const char *pkgname, const axon_config_t *cfg,
+                                       axon_ownership_index_t *index, FILE *manifest, char ***conflicts,
+                                       size_t *out_count) {
     if (!archive_path || !dest_dir || !conflicts || !out_count) return -1;
     *conflicts = NULL;
     *out_count = 0;
 
     struct archive *a = archive_read_new();
+    if (!a) return -1;
     archive_read_support_format_all(a);
     archive_read_support_filter_all(a);
 
-    if (archive_read_open_filename(a, archive_path, 10240) != ARCHIVE_OK) {
+    if (archive_read_open_filename(a, archive_path, 65536) != ARCHIVE_OK) {
         archive_read_free(a);
         return -1;
     }
@@ -99,13 +104,19 @@ int axon_archive_check_conflicts(const char *archive_path, const char *dest_dir,
     struct archive_entry *entry;
     char target_path[4096];
 
-    while (archive_read_next_header(a, &entry) == ARCHIVE_OK) {
+    int status;
+    while ((status = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
+        const char *name = archive_entry_pathname(entry);
+        if (!name || (manifest && axon_hook_manifest_entry(manifest, dest_dir, name) != 0)) {
+            archive_read_free(a);
+            return -1;
+        }
         if (archive_entry_filetype(entry) == AE_IFDIR) {
             archive_read_data_skip(a);
             continue;
         }
 
-        const char *current_path = archive_entry_pathname(entry);
+        const char *current_path = name;
         while (*current_path == '/' || (*current_path == '.' && *(current_path + 1) == '/')) {
             current_path++;
         }
@@ -134,8 +145,10 @@ int axon_archive_check_conflicts(const char *archive_path, const char *dest_dir,
         struct stat st;
         if (lstat(target_path, &st) == 0 && !S_ISDIR(st.st_mode)) {
             char *owner = NULL;
-            if (cfg) {
-                axon_db_check_ownership((const axon_config_t *)cfg, current_path, &owner);
+            if (cfg && index) {
+                axon_ownership_index_lookup(index, cfg, current_path, &owner);
+            } else if (cfg) {
+                axon_db_check_ownership(cfg, current_path, &owner);
             }
 
             /* If already owned by this package (upgrade scenario), allow */
@@ -167,7 +180,14 @@ int axon_archive_check_conflicts(const char *archive_path, const char *dest_dir,
 
     archive_read_close(a);
     archive_read_free(a);
-    return 0;
+    return manifest && status != ARCHIVE_EOF ? -1 : 0;
+}
+
+int axon_archive_check_conflicts(const char *archive_path, const char *dest_dir,
+                                 const char *pkgname, const void *cfg, char ***conflicts,
+                                 size_t *out_count) {
+    return axon_archive_check_conflicts_indexed(archive_path, dest_dir, pkgname, cfg, NULL, NULL,
+                                               conflicts, out_count);
 }
 
 int axon_archive_extract_pkg(const char *archive_path, const char *dest_dir, char ***out_files, size_t *out_count) {

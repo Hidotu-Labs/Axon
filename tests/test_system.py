@@ -312,6 +312,58 @@ post_install() { printf 'post:%s\\n' "$1" >> /events; }
         self.assertFalse((self.root / 'usr/share/sha-bad').exists())
         self.assertFalse(bad_archive.exists())
 
+    def test_bulk_upgrade_preserves_exact_lookup_priority(self):
+        def desc(name, version):
+            return f'%NAME%\n{name}\n\n%VERSION%\n{version}\n'
+
+        names = ('custom-first', 'core-first', 'missing')
+        for name in names:
+            self.write(f'var/lib/pacman/local/{name}-1-1/desc', desc(name, '1-1'))
+        self.manifest.write_text('custom-first|2-1|1|file:///unused|fixture|\n')
+
+        for repo, version, names_in_repo in (
+            ('core', '3-1', names[:2]),
+            ('extra', '4-1', names),
+        ):
+            with tarfile.open(self.sync / f'{repo}.db', 'w:gz') as tar:
+                for name in names_in_repo:
+                    payload = desc(name, version).encode()
+                    directory = 'mismatched-4-1' if name == 'missing' else f'{name}-{version}'
+                    entry = tarfile.TarInfo(f'{directory}/desc')
+                    entry.size = len(payload)
+                    tar.addfile(entry, io.BytesIO(payload))
+
+        bulk = self.run_axon('upg', '--check').stdout
+        self.assertIn('Total packages to upgrade: 2', bulk)
+        for name, version, repo in (('custom-first', '2-1', 'fixture'), ('core-first', '3-1', 'core')):
+            single = self.run_axon('upg', '--check', name).stdout
+            expected = f'{name:<25} 1-1 -> {version} [{repo}]'
+            self.assertIn(expected, bulk)
+            self.assertIn(expected, single)
+        self.assertNotIn('missing', bulk)
+
+    def test_upgrade_conflict_with_another_package_aborts_before_extraction(self):
+        own = 'usr/share/upgrade-own'
+        foreign = 'usr/share/upgrade-foreign'
+        safe = 'usr/share/upgrade-safe'
+        self.package('collision-demo', {own: 'old own'})
+        self.package('foreign-owner', {foreign: 'old foreign'})
+        self.package('safe-demo', {safe: 'old safe'})
+        self.run_axon('get', '--noconfirm', '--no-hooks', '--no-scriptlets',
+                      'collision-demo', 'foreign-owner', 'safe-demo')
+
+        self.manifest.write_text('')
+        self.package('collision-demo', {own: 'new own', foreign: 'new foreign'}, version='2.0')
+        self.package('safe-demo', {safe: 'new safe'}, version='2.0')
+        result = self.run_axon('upg', '--noconfirm', '--no-hooks', '--no-scriptlets',
+                               success=False)
+        self.assertIn(f'{foreign} exists in filesystem (owned by foreign-owner-1.0-1)',
+                      result.stderr)
+        self.assertNotIn(f'{own} exists in filesystem', result.stderr)
+        self.assertNotIn(f'{safe} exists in filesystem', result.stderr)
+        for path, content in ((own, 'old own'), (foreign, 'old foreign'), (safe, 'old safe')):
+            self.assertEqual((self.root / path).read_text(), content)
+
     def test_upgrade_replaces_files_cleans_old_db_and_runs_dual_trigger_hook(self):
         self.shell()
         self.write(
@@ -350,6 +402,11 @@ post_install() { printf 'post:%s\\n' "$1" >> /events; }
         self.assertIn('post_install:1.0.0', events)
         self.assertIn('hook:kernel-v1', events)
 
+        self.write(
+            'usr/share/libalpm/hooks/10-before-kernel.hook',
+            '[Trigger]\nType = Path\nOperation = Upgrade\nTarget = usr/lib/avoryos/kernel\n\n'
+            '[Action]\nWhen = PreTransaction\nExec = /bin/bash -c \'printf "before:%s\\n" "$(</usr/lib/avoryos/kernel)" >> /events\'\n',
+        )
         write_pkg('2.0.0', b'kernel-v2')
         chk = self.run_axon('upg', '--check', 'kernel-demo')
         self.assertIn('1.0.0-1 -> 2.0.0', chk.stdout)
@@ -362,6 +419,8 @@ post_install() { printf 'post:%s\\n' "$1" >> /events; }
         events = (self.root / 'events').read_text()
         self.assertIn('post_upgrade:2.0.0', events)
         self.assertIn('hook:kernel-v2', events)
+        self.assertIn('before:kernel-v1', events)
+        self.assertLess(events.index('before:kernel-v1'), events.index('hook:kernel-v2'))
 
         # Already up to date
         up_to_date = self.run_axon('upg', '--noconfirm', 'kernel-demo')

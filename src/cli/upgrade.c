@@ -182,6 +182,8 @@ int cmd_upgrade(int argc, char **argv, const axon_config_t *cfg) {
         return 1;
     }
 
+    size_t lookup_count = filter_count ? filter_count : installed->count;
+    axon_repo_index_t *repo_index = lookup_count > 1 ? axon_repo_index_new(&mgr) : NULL;
     bool is_live_root = (!local_cfg.root_dir || strcmp(local_cfg.root_dir, "/") == 0);
 
     for (size_t i = 0; i < installed->count; i++) {
@@ -209,10 +211,10 @@ int cmd_upgrade(int argc, char **argv, const axon_config_t *cfg) {
         }
         if (already_queued) continue;
 
-        axon_package_t *remote_pkg = axon_repo_find(&mgr, local_pkg->name);
-        if (!remote_pkg) continue;
+        axon_package_t *direct = repo_index ? NULL : axon_repo_find(&mgr, local_pkg->name);
+        const axon_package_t *remote = repo_index ? axon_repo_index_find(repo_index, local_pkg->name) : direct;
 
-        if (axon_version_cmp(remote_pkg->version, local_pkg->version) > 0) {
+        if (remote && axon_version_cmp(remote->version, local_pkg->version) > 0) {
             if (is_live_root && axon_is_protected_pkg(local_pkg->name)) {
                 if (cfg->color) {
                     fprintf(stderr, "%swarning:%s skipping protected system package '%s%s%s' on live root\n",
@@ -221,20 +223,22 @@ int cmd_upgrade(int argc, char **argv, const axon_config_t *cfg) {
                     fprintf(stderr, "warning: skipping protected system package '%s' on live root\n",
                             local_pkg->name);
                 }
-                axon_package_free(remote_pkg);
+                axon_package_free(direct);
                 continue;
             }
 
+            axon_package_t *remote_pkg = repo_index ? axon_package_clone(remote) : direct;
+            direct = NULL;
             size_t idx = to_upgrade->count;
             if (axon_pkg_list_add(to_upgrade, remote_pkg) == 0) {
                 old_versions[idx] = strdup(local_pkg->version ? local_pkg->version : "unknown");
             } else {
                 axon_package_free(remote_pkg);
             }
-        } else {
-            axon_package_free(remote_pkg);
         }
+        axon_package_free(direct);
     }
+    axon_repo_index_free(repo_index);
 
     if (to_upgrade->count == 0) {
         if (cfg->color) {
@@ -350,6 +354,7 @@ int cmd_upgrade(int argc, char **argv, const axon_config_t *cfg) {
     }
 
     int overall_status = 0;
+    char *hook_manifest = NULL;
     const char *cache_dir = local_cfg.cache_path ? local_cfg.cache_path : "/var/cache/axon/pkg";
     char **downloaded_paths = calloc(to_upgrade->count, sizeof(char *));
     if (!downloaded_paths) {
@@ -397,14 +402,29 @@ int cmd_upgrade(int argc, char **argv, const axon_config_t *cfg) {
             printf(":: Checking for file conflicts...\n");
         }
 
+        FILE *manifest = no_hooks ? NULL : axon_hook_manifest_open(&hook_manifest);
+        if (!no_hooks && !manifest) {
+            overall_status = 1;
+            goto finish_transaction;
+        }
+        axon_ownership_index_t ownership = {0};
         bool has_conflicts = false;
         for (size_t i = 0; i < to_upgrade->count; i++) {
             axon_package_t *pkg = to_upgrade->packages[i];
-            if (!downloaded_paths[i]) continue;
+            if (!downloaded_paths[i]) {
+                if (manifest) has_conflicts = true;
+                continue;
+            }
+            if (manifest && axon_hook_manifest_package(manifest, &local_cfg, pkg) != 0) {
+                has_conflicts = true;
+                break;
+            }
 
             char **conflicts = NULL;
             size_t conflict_count = 0;
-            if (axon_archive_check_conflicts(downloaded_paths[i], local_cfg.root_dir, pkg->name, &local_cfg, &conflicts, &conflict_count) != 0)
+            if (axon_archive_check_conflicts_indexed(downloaded_paths[i], local_cfg.root_dir,
+                                                    pkg->name, &local_cfg, &ownership, manifest,
+                                                    &conflicts, &conflict_count) != 0)
                 has_conflicts = true;
             if (conflict_count > 0) {
                 has_conflicts = true;
@@ -426,6 +446,8 @@ int cmd_upgrade(int argc, char **argv, const axon_config_t *cfg) {
             }
         }
 
+        axon_ownership_index_free(&ownership);
+        if (manifest && fclose(manifest) != 0) has_conflicts = true;
         if (has_conflicts) {
             if (cfg->color) {
                 fprintf(stderr, "%serror:%s aborting transaction: no files were written to disk\n", ANSI_BOLD_RED, ANSI_RESET);
@@ -440,10 +462,9 @@ int cmd_upgrade(int argc, char **argv, const axon_config_t *cfg) {
         }
     }
 
-    char *hook_manifest = NULL;
     if (!no_hooks && axon_hooks(&local_cfg, to_upgrade, downloaded_paths, "PreTransaction", &hook_manifest) != 0) {
         overall_status = 1;
-        goto finish_hook_cleanup;
+        goto finish_transaction;
     }
 
     /* Phase 3: Extract, install, and update local database */
@@ -472,7 +493,7 @@ int cmd_upgrade(int argc, char **argv, const axon_config_t *cfg) {
 
         if (!no_scriptlets && axon_scriptlet(&local_cfg, archive_path, pkg, "pre_upgrade") != 0) {
             overall_status = 1;
-            goto finish_hook_cleanup;
+            goto finish_transaction;
         }
 
         char **installed_files = NULL;
@@ -491,7 +512,7 @@ int cmd_upgrade(int argc, char **argv, const axon_config_t *cfg) {
             for (size_t f = 0; f < file_count; f++) free(installed_files[f]);
             free(installed_files);
             overall_status = 1;
-            goto finish_hook_cleanup;
+            goto finish_transaction;
         }
 
         for (size_t f = 0; f < file_count; f++) {
@@ -510,7 +531,7 @@ int cmd_upgrade(int argc, char **argv, const axon_config_t *cfg) {
         if (record_rc != 0 || (!no_scriptlets && axon_scriptlet(&local_cfg, archive_path, pkg, "post_upgrade") != 0)) {
             fprintf(stderr, "error: incomplete upgrade of %s; files may already be present\n", pkg->name);
             overall_status = 1;
-            goto finish_hook_cleanup;
+            goto finish_transaction;
         }
 
         if (cfg->color) {
@@ -531,13 +552,12 @@ int cmd_upgrade(int argc, char **argv, const axon_config_t *cfg) {
         axon_update_mime_database(&local_cfg);
     }
 
-finish_hook_cleanup:
+finish_transaction:
     if (hook_manifest) {
         unlink(hook_manifest);
         free(hook_manifest);
     }
 
-finish_transaction:
     for (size_t i = 0; i < to_upgrade->count; i++) {
         if (!keep_cache && downloaded_paths[i]) unlink(downloaded_paths[i]);
         free(downloaded_paths[i]);

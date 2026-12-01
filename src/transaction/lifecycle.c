@@ -66,51 +66,78 @@ int axon_scriptlet(const axon_config_t *cfg, const char *archive_path,
     return rc;
 }
 
+FILE *axon_hook_manifest_open(char **manifest_path) {
+    char path[] = "/tmp/axon-transaction-XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) return NULL;
+    FILE *manifest = fdopen(fd, "w");
+    if (!manifest) {
+        close(fd);
+        unlink(path);
+        return NULL;
+    }
+    *manifest_path = strdup(path);
+    if (!*manifest_path) {
+        fclose(manifest);
+        unlink(path);
+        return NULL;
+    }
+    return manifest;
+}
+
+int axon_hook_manifest_package(FILE *manifest, const axon_config_t *cfg,
+                               const axon_package_t *pkg) {
+    const char *op = axon_db_is_installed(cfg, pkg->name) ? "Upgrade" : "Install";
+    return fprintf(manifest, "Package\t%s\t%s\t%s\n", op, pkg->name, pkg->version) < 0 ? -1 : 0;
+}
+
+int axon_hook_manifest_entry(FILE *manifest, const char *root, const char *name) {
+    if (!name) return -1;
+    while (!strncmp(name, "./", 2)) name += 2;
+    if (strpbrk(name, "\t\n\r") || name[0] == '/' || strstr(name, "../")) return -1;
+    if (!strcmp(name, ".PKGINFO") || !strcmp(name, ".BUILDINFO") ||
+        !strcmp(name, ".MTREE") || !strcmp(name, ".INSTALL") || !strcmp(name, ".CHANGELOG")) return 0;
+
+    char dest[PATH_MAX];
+    snprintf(dest, sizeof(dest), "%s/%s", root, name);
+    struct stat st;
+    const char *op = lstat(dest, &st) == 0 ? "Upgrade" : "Install";
+    return fprintf(manifest, "Path\t%s\t%s\n", op, name) < 0 ? -1 : 0;
+}
+
 int axon_hooks(const axon_config_t *cfg, const axon_pkg_list_t *packages,
                char **archives, const char *phase, char **manifest_path) {
     if (*manifest_path) {
         return axon_run_hooks(cfg, *manifest_path, phase);
     }
-    char path[] = "/tmp/axon-transaction-XXXXXX";
-    int fd = mkstemp(path);
-    if (fd < 0) return -1;
-    FILE *manifest = fdopen(fd, "w");
-    if (!manifest) { close(fd); unlink(path); return -1; }
+
+    FILE *manifest = axon_hook_manifest_open(manifest_path);
+    if (!manifest) return -1;
     int rc = 0;
     for (size_t i = 0; i < packages->count && !rc; i++) {
-        const axon_package_t *pkg = packages->packages[i];
-        const char *pkg_op = axon_db_is_installed(cfg, pkg->name) ? "Upgrade" : "Install";
-        fprintf(manifest, "Package\t%s\t%s\t%s\n", pkg_op, pkg->name, pkg->version);
+        rc = axon_hook_manifest_package(manifest, cfg, packages->packages[i]);
+        if (rc) break;
         struct archive *a = archive_read_new();
-        archive_read_support_filter_all(a); archive_read_support_format_all(a);
+        if (!a) { rc = -1; break; }
+        archive_read_support_filter_all(a);
+        archive_read_support_format_all(a);
         if (archive_read_open_filename(a, archives[i], 65536) != ARCHIVE_OK) rc = -1;
         struct archive_entry *entry;
         int status = ARCHIVE_EOF;
         while (!rc && (status = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
-            const char *name = archive_entry_pathname(entry);
-            while (!strncmp(name, "./", 2)) name += 2;
-            if (strpbrk(name, "\t\n\r") || name[0] == '/' || strstr(name, "../")) { rc = -1; break; }
-            if (strcmp(name, ".PKGINFO") && strcmp(name, ".BUILDINFO") &&
-                strcmp(name, ".MTREE") && strcmp(name, ".INSTALL") && strcmp(name, ".CHANGELOG")) {
-                char dest[PATH_MAX];
-                snprintf(dest, sizeof(dest), "%s/%s", cfg->root_dir, name);
-                struct stat st;
-                fprintf(manifest, "Path\t%s\t%s\n", lstat(dest, &st) == 0 ? "Upgrade" : "Install", name);
-            }
-            archive_read_data_skip(a);
+            rc = axon_hook_manifest_entry(manifest, cfg->root_dir, archive_entry_pathname(entry));
+            if (!rc) archive_read_data_skip(a);
         }
         if (!rc && status != ARCHIVE_EOF) rc = -1;
         archive_read_free(a);
     }
     if (fclose(manifest) != 0) rc = -1;
-    if (!rc) {
-        rc = axon_run_hooks(cfg, path, phase);
+    if (!rc) rc = axon_run_hooks(cfg, *manifest_path, phase);
+    if (rc) {
+        unlink(*manifest_path);
+        free(*manifest_path);
+        *manifest_path = NULL;
     }
-    if (rc == 0) {
-        *manifest_path = strdup(path);
-        if (!*manifest_path) rc = -1;
-    }
-    if (rc) unlink(path);
     return rc;
 }
 

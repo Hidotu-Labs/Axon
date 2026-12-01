@@ -3,6 +3,7 @@
 
 #include "axon/package.h"
 #include "axon/config.h"
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -19,6 +20,22 @@ int axon_db_remove_package_ext(const axon_config_t *cfg, const char *pkgname, bo
 int axon_db_migrate_legacy(const axon_config_t *cfg);
 
 /* File ownership */
+typedef struct {
+    void *tree;
+    bool attempted;
+    bool ready;
+} axon_ownership_index_t;
+
+void axon_ownership_index_free(axon_ownership_index_t *index);
+int axon_ownership_index_lookup(axon_ownership_index_t *index, const axon_config_t *cfg,
+                                const char *filepath, char **owner_pkg);
+
+/* Reuse a zero-initialized ownership index across the pre-commit archive checks. */
+int axon_archive_check_conflicts_indexed(const char *archive_path, const char *dest_dir,
+                                       const char *pkgname, const axon_config_t *cfg,
+                                       axon_ownership_index_t *index, FILE *manifest, char ***conflicts,
+                                       size_t *out_count);
+
 int axon_db_check_ownership(const axon_config_t *cfg, const char *filepath, char **owner_pkg);
 
 #ifdef __cplusplus

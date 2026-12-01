@@ -121,6 +121,7 @@ int cmd_get(int argc, char **argv, const axon_config_t *cfg) {
     }
 
     int overall_status = 0;
+    axon_resolver_t resolver = {.mgr = &mgr};
 
     for (int i = 1; i < argc; i++) {
         const char *pkgname = argv[i];
@@ -145,7 +146,7 @@ int cmd_get(int argc, char **argv, const axon_config_t *cfg) {
             continue;
         }
 
-        if (axon_dependency_installed(&local_cfg, pkgname)) {
+        if (axon_resolver_installed(&resolver, pkgname)) {
             if (cfg->color) {
                 printf("%swarning:%s package '%s%s%s' is already installed\n",
                        ANSI_BOLD_YELLOW, ANSI_RESET, ANSI_BOLD_WHITE, pkgname, ANSI_RESET);
@@ -162,7 +163,7 @@ int cmd_get(int argc, char **argv, const axon_config_t *cfg) {
             printf(":: Resolving dependencies for %s...\n", pkgname);
         }
 
-        int rrc = axon_resolve_deps(&mgr, pkgname, to_install);
+        int rrc = axon_resolver_resolve(&resolver, pkgname, to_install);
         if (rrc != 0) {
             if (cfg->color) {
                 fprintf(stderr, "%serror:%s failed to resolve dependencies for package '%s%s%s'\n",
@@ -173,6 +174,8 @@ int cmd_get(int argc, char **argv, const axon_config_t *cfg) {
             overall_status = 1;
         }
     }
+
+    axon_resolver_free(&resolver);
 
     if (overall_status != 0) {
         fprintf(stderr, "error: dependency resolution failed; installation aborted before downloading\n");

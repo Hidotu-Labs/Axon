@@ -31,6 +31,12 @@ void axon_repo_mgr_free(axon_repo_mgr_t *mgr);
 int axon_repo_search(axon_repo_mgr_t *mgr, const char *query, axon_pkg_list_t *results);
 axon_package_t *axon_repo_find(axon_repo_mgr_t *mgr, const char *pkgname);
 
+/* Exact-name lookups over a snapshot taken in repository priority order. */
+typedef struct axon_repo_index axon_repo_index_t;
+axon_repo_index_t *axon_repo_index_new(axon_repo_mgr_t *mgr);
+const axon_package_t *axon_repo_index_find(axon_repo_index_t *index, const char *name);
+void axon_repo_index_free(axon_repo_index_t *index);
+
 /* Custom / GitHub Repository specific searching */
 int axon_custom_repo_search(const axon_config_t *cfg, const axon_repo_t *repo, const char *query, axon_pkg_list_t *results);
 axon_package_t *axon_custom_repo_find(const axon_config_t *cfg, const axon_repo_t *repo, const char *pkgname);
@@ -38,6 +44,7 @@ axon_package_t *axon_custom_repo_find(const axon_config_t *cfg, const axon_repo_
 /* Arch Linux repository specific searching */
 int axon_arch_search_db(const char *db_path, const char *repo_name, const char *query, axon_pkg_list_t *results);
 int axon_arch_search_all(const axon_config_t *cfg, const char *query, axon_pkg_list_t *results);
+int axon_arch_list_exact(const axon_config_t *cfg, axon_pkg_list_t *results);
 axon_package_t *axon_arch_find_pkg(const axon_config_t *cfg, const char *pkgname);
 
 /* Mirrorlist */
