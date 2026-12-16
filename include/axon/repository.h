@@ -65,9 +65,14 @@ typedef struct {
     size_t url_count;
     size_t expected_size;
     int status; /* 0 = ok, -1 = error, 1 = pending, 2 = active */
+    bool retry_package;
+    bool retryable;
+    char error[160];
 
     /* Internal execution state */
     size_t current_url_idx;
+    unsigned int attempts;
+    int64_t resume_from;
     char part_path[2048];
     FILE *fp;
     void *easy;

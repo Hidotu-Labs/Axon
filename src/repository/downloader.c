@@ -219,9 +219,9 @@ static int parallel_xferinfo_cb(void *clientp, curl_off_t dltotal, curl_off_t dl
     (void)ulnow;
     axon_download_task_t *task = (axon_download_task_t *)clientp;
     if (!task) return 0;
-    task->dlnow = (int64_t)dlnow;
+    task->dlnow = task->resume_from + (int64_t)dlnow;
     if (dltotal > 0) {
-        task->dltotal = (int64_t)dltotal;
+        task->dltotal = task->resume_from + (int64_t)dltotal;
     }
     return 0;
 }
@@ -232,6 +232,27 @@ static int64_t get_time_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+static bool retryable_transfer(CURLcode result, long http_code) {
+    switch (result) {
+    case CURLE_COULDNT_RESOLVE_HOST:
+    case CURLE_COULDNT_CONNECT:
+    case CURLE_SSL_CONNECT_ERROR:
+    case CURLE_OPERATION_TIMEDOUT:
+    case CURLE_PARTIAL_FILE:
+    case CURLE_GOT_NOTHING:
+    case CURLE_SEND_ERROR:
+    case CURLE_RECV_ERROR:
+    case CURLE_HTTP2:
+    case CURLE_HTTP2_STREAM:
+        return true;
+    case CURLE_HTTP_RETURNED_ERROR:
+        return http_code == 408 || http_code == 500 || http_code == 502 ||
+               http_code == 503 || http_code == 504;
+    default:
+        return false;
+    }
+}
+
 static int start_download_task(CURLM *multi, axon_download_task_t *task, bool is_tty, bool color) {
     if (!task || task->current_url_idx >= task->url_count) {
         if (task) task->status = -1;
@@ -239,28 +260,45 @@ static int start_download_task(CURLM *multi, axon_download_task_t *task, bool is
     }
 
     char part_path[2048];
-    int part_path_len = snprintf(part_path, sizeof(part_path), "%s.part.XXXXXX", task->dest_path);
-    if (part_path_len < 0 || (size_t)part_path_len >= sizeof(part_path)) {
-        task->status = -1;
-        return -1;
-    }
+    FILE *fp;
+    if (task->resume_from > 0) {
+        memcpy(part_path, task->part_path, sizeof(part_path));
+        fp = fopen(part_path, "ab");
+        if (!fp) {
+            snprintf(task->error, sizeof(task->error), "reopening temporary file: %s", strerror(errno));
+            unlink(part_path);
+            task->status = -1;
+            return -1;
+        }
+    } else {
+        int part_path_len = snprintf(part_path, sizeof(part_path), "%s.part.XXXXXX", task->dest_path);
+        if (part_path_len < 0 || (size_t)part_path_len >= sizeof(part_path)) {
+            snprintf(task->error, sizeof(task->error), "temporary file path is too long");
+            task->status = -1;
+            return -1;
+        }
 
-    int part_fd = mkstemp(part_path);
-    if (part_fd < 0) {
-        task->status = -1;
-        return -1;
-    }
+        int part_fd = mkstemp(part_path);
+        if (part_fd < 0) {
+            snprintf(task->error, sizeof(task->error), "creating temporary file: %s", strerror(errno));
+            task->status = -1;
+            return -1;
+        }
 
-    FILE *fp = fdopen(part_fd, "wb");
-    if (!fp) {
-        close(part_fd);
-        unlink(part_path);
-        task->status = -1;
-        return -1;
+        fp = fdopen(part_fd, "wb");
+        if (!fp) {
+            snprintf(task->error, sizeof(task->error), "opening temporary file: %s", strerror(errno));
+            close(part_fd);
+            unlink(part_path);
+            task->status = -1;
+            return -1;
+        }
+
     }
 
     CURL *easy = curl_easy_init();
     if (!easy) {
+        snprintf(task->error, sizeof(task->error), "could not initialize curl");
         fclose(fp);
         unlink(part_path);
         task->status = -1;
@@ -271,10 +309,8 @@ static int start_download_task(CURLM *multi, axon_download_task_t *task, bool is
     task->part_path[sizeof(task->part_path) - 1] = '\0';
     task->fp = fp;
     task->easy = easy;
-    task->dlnow = 0;
-    if (task->expected_size > 0) {
-        task->dltotal = (int64_t)task->expected_size;
-    }
+    task->dlnow = task->resume_from;
+    task->dltotal = (int64_t)task->expected_size;
 
     const char *url = task->urls[task->current_url_idx];
     curl_easy_setopt(easy, CURLOPT_URL, url);
@@ -285,7 +321,9 @@ static int start_download_task(CURLM *multi, axon_download_task_t *task, bool is
     curl_easy_setopt(easy, CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(easy, CURLOPT_LOW_SPEED_LIMIT, 1024L);
-    curl_easy_setopt(easy, CURLOPT_LOW_SPEED_TIME, 15L);
+    curl_easy_setopt(easy, CURLOPT_LOW_SPEED_TIME, task->retry_package ? 30L : 15L);
+    if (task->resume_from > 0)
+        curl_easy_setopt(easy, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)task->resume_from);
     curl_easy_setopt(easy, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(easy, CURLOPT_XFERINFOFUNCTION, parallel_xferinfo_cb);
     curl_easy_setopt(easy, CURLOPT_XFERINFODATA, task);
@@ -293,6 +331,7 @@ static int start_download_task(CURLM *multi, axon_download_task_t *task, bool is
 
     CURLMcode mrc = curl_multi_add_handle(multi, easy);
     if (mrc != CURLM_OK) {
+        snprintf(task->error, sizeof(task->error), "%s", curl_multi_strerror(mrc));
         fclose(fp);
         task->fp = NULL;
         unlink(task->part_path);
@@ -304,7 +343,7 @@ static int start_download_task(CURLM *multi, axon_download_task_t *task, bool is
 
     task->status = 2; /* active */
     if (!is_tty) {
-        if (task->current_url_idx == 0) {
+        if (task->current_url_idx == 0 && task->attempts == 0) {
             if (color) {
                 printf("  %s::%s Downloading %s%s%s...\n",
                        ANSI_BOLD_BLUE, ANSI_RESET, ANSI_BOLD_WHITE, task->display_name ? task->display_name : "package", ANSI_RESET);
@@ -422,6 +461,10 @@ int axon_download_parallel(axon_download_task_t *tasks, size_t task_count, int m
 
     for (size_t i = 0; i < task_count; i++) {
         tasks[i].status = 1; /* pending */
+        tasks[i].retryable = false;
+        tasks[i].attempts = 0;
+        tasks[i].resume_from = 0;
+        tasks[i].error[0] = '\0';
         tasks[i].current_url_idx = 0;
         tasks[i].part_path[0] = '\0';
         tasks[i].fp = NULL;
@@ -473,15 +516,31 @@ int axon_download_parallel(axon_download_task_t *tasks, size_t task_count, int m
                 curl_easy_cleanup(easy);
                 task->easy = NULL;
 
+                int write_error = 0;
                 if (task->fp) {
-                    fclose(task->fp);
+                    if (fclose(task->fp) != 0)
+                        write_error = errno;
                     task->fp = NULL;
                 }
 
-                bool success = (result == CURLE_OK && (http_code == 0 || (http_code >= 200 && http_code < 300)));
+                bool range_rejected = task->resume_from > 0 &&
+                    (result == CURLE_RANGE_ERROR || http_code == 416 ||
+                     (http_code >= 200 && http_code < 300 && http_code != 206));
+                bool success = !write_error && !range_rejected && result == CURLE_OK &&
+                               (http_code == 0 || (http_code >= 200 && http_code < 300));
+                task->retryable = !write_error && retryable_transfer(result, http_code);
+                if (write_error)
+                    snprintf(task->error, sizeof(task->error), "writing temporary file: %s", strerror(write_error));
+                else if (range_rejected)
+                    snprintf(task->error, sizeof(task->error), "server rejected the download range");
+                else if (!success && http_code >= 300)
+                    snprintf(task->error, sizeof(task->error), "HTTP %ld", http_code);
+                else if (!success)
+                    snprintf(task->error, sizeof(task->error), "%s", curl_easy_strerror(result));
                 if (success && task->expected_size > 0) {
                     struct stat st;
                     if (stat(task->part_path, &st) != 0 || (size_t)st.st_size != task->expected_size) {
+                        snprintf(task->error, sizeof(task->error), "downloaded file has an unexpected size");
                         success = false;
                     }
                 }
@@ -509,6 +568,7 @@ int axon_download_parallel(axon_download_task_t *tasks, size_t task_count, int m
                             fflush(stdout);
                         }
                     } else {
+                        snprintf(task->error, sizeof(task->error), "saving download: %s", strerror(errno));
                         unlink(task->part_path);
                         task->status = -1;
                         completed_count++;
@@ -521,8 +581,32 @@ int axon_download_parallel(axon_download_task_t *tasks, size_t task_count, int m
                         }
                     }
                 } else {
-                    unlink(task->part_path);
-                    task->current_url_idx++;
+                    const char *url = task->urls[task->current_url_idx];
+                    bool is_http = strncmp(url, "http://", 7) == 0 ||
+                                   strncmp(url, "https://", 8) == 0;
+                    bool retry_same = task->retry_package && !write_error &&
+                        task->attempts < 10 &&
+                        (task->retryable || range_rejected ||
+                         (result == CURLE_HTTP_RETURNED_ERROR && http_code == 429));
+
+                    /* Keep partial package data only for another attempt at the same URL. */
+                    struct stat partial;
+                    if (retry_same && is_http && !range_rejected &&
+                        (http_code == 200 || http_code == 206) &&
+                        stat(task->part_path, &partial) == 0 && partial.st_size > 0 &&
+                        (task->expected_size == 0 || (size_t)partial.st_size < task->expected_size)) {
+                        task->resume_from = partial.st_size;
+                    } else {
+                        unlink(task->part_path);
+                        task->resume_from = 0;
+                    }
+
+                    if (retry_same) {
+                        task->attempts++;
+                    } else {
+                        task->attempts = 0;
+                        task->current_url_idx++;
+                    }
                     if (task->current_url_idx < task->url_count) {
                         if (start_download_task(multi, task, is_tty, color) != 0) {
                             task->status = -1;
@@ -544,15 +628,6 @@ int axon_download_parallel(axon_download_task_t *tasks, size_t task_count, int m
                                 slots[s] = NULL;
                                 break;
                             }
-                        }
-                        if (!is_tty) {
-                            if (color) {
-                                fprintf(stderr, "  %serror:%s failed to download %s\n",
-                                        ANSI_BOLD_RED, ANSI_RESET, task->display_name ? task->display_name : "package");
-                            } else {
-                                fprintf(stderr, "  error: failed to download %s\n", task->display_name ? task->display_name : "package");
-                            }
-                            fflush(stderr);
                         }
                     }
                 }

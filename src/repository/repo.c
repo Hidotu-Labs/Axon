@@ -594,8 +594,8 @@ int axon_repo_sync_all(axon_repo_mgr_t *mgr) {
         }
     }
 
-    int drc = axon_download_parallel(tasks, total_tasks, max_concurrent, color);
-    int overall_status = (drc == 0) ? 0 : -1;
+    axon_download_parallel(tasks, total_tasks, max_concurrent, color);
+    int overall_status = 0;
 
     /* Create symlinks for Arch repos */
     for (size_t r = 0; arch_repos[r]; r++) {
@@ -618,13 +618,18 @@ int axon_repo_sync_all(axon_repo_mgr_t *mgr) {
 
     /* Check custom repos status */
     for (size_t i = 0; i < custom_count; i++) {
+        if (tasks[i].status != 0 && tasks[i].retryable) {
+            fprintf(stderr, ":: Retrying %s (%s)\n", tasks[i].display_name, tasks[i].error);
+            axon_download_parallel(&tasks[i], 1, 1, color);
+        }
         if (tasks[i].status != 0) {
             overall_status = -1;
+            const char *detail = tasks[i].error[0] ? tasks[i].error : "download did not complete";
             if (color) {
-                fprintf(stderr, "  %serror:%s failed to download %s%s%s\n",
-                        ANSI_BOLD_RED, ANSI_RESET, ANSI_BOLD_WHITE, tasks[i].display_name, ANSI_RESET);
+                fprintf(stderr, "  %serror:%s failed to download %s%s%s (%s)\n",
+                        ANSI_BOLD_RED, ANSI_RESET, ANSI_BOLD_WHITE, tasks[i].display_name, ANSI_RESET, detail);
             } else {
-                fprintf(stderr, "  error: failed to download %s\n", tasks[i].display_name);
+                fprintf(stderr, "  error: failed to download %s (%s)\n", tasks[i].display_name, detail);
             }
         }
     }
@@ -719,6 +724,7 @@ int axon_repo_download_pkgs(axon_repo_mgr_t *mgr, axon_package_t **pkgs, size_t 
         t->display_name = strdup(filename);
         t->dest_path = strdup(dest_file);
         t->expected_size = pkg->csize;
+        t->retry_package = true;
 
         if (!pkg->is_arch && pkg->url &&
             (strncmp(pkg->url, "http://", 7) == 0 || strncmp(pkg->url, "https://", 8) == 0)) {
@@ -798,12 +804,16 @@ int axon_repo_download_pkgs(axon_repo_mgr_t *mgr, axon_package_t **pkgs, size_t 
             out_filepaths[orig] = strdup(tasks[t].dest_path);
         } else {
             any_failed = true;
+            const char *detail = tasks[t].error[0] ? tasks[t].error : "download did not complete";
             if (color) {
-                fprintf(stderr, "%serror:%s failed to download package archive for %s\n",
-                        ANSI_BOLD_RED, ANSI_RESET, pkgs[orig]->name);
+                fprintf(stderr, "%serror:%s failed to download package archive for %s: %s\n",
+                        ANSI_BOLD_RED, ANSI_RESET, pkgs[orig]->name, detail);
             } else {
-                fprintf(stderr, "error: failed to download package archive for %s\n", pkgs[orig]->name);
+                fprintf(stderr, "error: failed to download package archive for %s: %s\n",
+                        pkgs[orig]->name, detail);
             }
+            if (strcmp(detail, "HTTP 404") == 0)
+                fprintf(stderr, "hint: run 'axon sync', then retry the package operation\n");
         }
     }
 

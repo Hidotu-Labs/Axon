@@ -316,25 +316,33 @@ int axon_archive_extract_pkg(const char *archive_path, const char *dest_dir, cha
 
         archive_entry_set_pathname(entry, target_path);
 
+        /* FAT boot partitions cannot store all of the package metadata. */
         r = archive_write_header(ext, entry);
-        if (r < ARCHIVE_OK) {
-            fprintf(stderr, "error: archive_write_header: %s\n", archive_error_string(ext));
-            break;
-        } else if (archive_entry_size(entry) > 0) {
+        if (r < ARCHIVE_OK)
+            fprintf(stderr, "%s: %s: %s\n", r == ARCHIVE_WARN ? "warning" : "error",
+                    target_path, archive_error_string(ext));
+        if (r < ARCHIVE_WARN) break;
+
+        if (archive_entry_size(entry) > 0) {
             const void *buff;
             size_t size;
             la_int64_t offset;
 
             while ((r = archive_read_data_block(a, &buff, &size, &offset)) == ARCHIVE_OK) {
                 if (archive_write_data_block(ext, buff, size, offset) < ARCHIVE_OK) {
-                    fprintf(stderr, "error: archive_write_data_block: %s\n", archive_error_string(ext));
+                    fprintf(stderr, "error: writing %s: %s\n", target_path, archive_error_string(ext));
                     r = ARCHIVE_FATAL;
                     break;
                 }
             }
+            if (r != ARCHIVE_EOF) break;
         }
-        if (r < ARCHIVE_OK && r != ARCHIVE_EOF) break;
-        if (archive_write_finish_entry(ext) < ARCHIVE_OK) { r = ARCHIVE_FATAL; break; }
+
+        r = archive_write_finish_entry(ext);
+        if (r < ARCHIVE_OK)
+            fprintf(stderr, "%s: %s: %s\n", r == ARCHIVE_WARN ? "warning" : "error",
+                    target_path, archive_error_string(ext));
+        if (r < ARCHIVE_WARN) break;
     }
 
     archive_read_close(a);

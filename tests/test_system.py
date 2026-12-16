@@ -218,6 +218,46 @@ post_install() { printf 'post:%s\\n' "$1" >> /events; }
                                         capture_output=True, text=True)
         self.assertNotEqual(pacman_q_after.returncode, 0)
 
+    def test_sync_retries_transient_manifest_failure(self):
+        manifest = b'test|1.0|42|https://example.invalid/test.tar|fixture\n'
+        manifest_responses = [503, 200, 404]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == '/packages.txt':
+                    status = manifest_responses.pop(0)
+                    payload = manifest
+                else:
+                    status = 200
+                    payload = b'database'
+                self.send_response(status)
+                self.end_headers()
+                if status == 200:
+                    self.wfile.write(payload)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base_url = f'http://127.0.0.1:{server.server_address[1]}'
+        self.conf.write_text(f'[fixture]\nServer = {base_url}/packages.txt\n')
+        mirrors = self.base / 'mirrorlist'
+        mirrors.write_text(f'Server = {base_url}/$repo\n')
+
+        result = self.run_axon('sync', '--mirrorlist', mirrors)
+        self.assertIn('Retrying fixture.txt (HTTP 503)', result.stderr)
+        self.assertEqual(self.manifest.read_bytes(), manifest)
+
+        result = self.run_axon('sync', '--mirrorlist', mirrors, success=False)
+        self.assertIn('failed to download fixture.txt (HTTP 404)', result.stderr)
+        self.assertNotIn('Retrying', result.stderr)
+        self.assertEqual(self.manifest.read_bytes(), manifest)
+        self.assertEqual(manifest_responses, [])
+
     def test_parallel_downloads(self):
         server_dir = self.base / 'http_server'
         server_dir.mkdir()
@@ -231,9 +271,36 @@ post_install() { printf 'post:%s\\n' "$1" >> /events; }
                 entry.mode = 0o644
                 tar.addfile(entry, io.BytesIO(payload))
 
+        requests = {name: [] for name in ('/multi-a.tar', '/multi-b.tar')}
+        partial_size = 1024
+
         class QuietHandler(http.server.SimpleHTTPRequestHandler):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, directory=str(server_dir), **kwargs)
+
+            def do_GET(self):
+                attempts = requests.get(self.path)
+                if attempts is None:
+                    return super().do_GET()
+
+                attempts.append(self.headers.get('Range'))
+                archive = (server_dir / self.path.removeprefix('/')).read_bytes()
+                if len(attempts) == 1:
+                    self.send_response(200)
+                    self.send_header('Content-Length', str(len(archive)))
+                    self.end_headers()
+                    self.wfile.write(archive[:partial_size])
+                elif self.path == '/multi-a.tar':
+                    self.send_response(206)
+                    self.send_header('Content-Range', f'bytes {partial_size}-{len(archive) - 1}/{len(archive)}')
+                    self.send_header('Content-Length', str(len(archive) - partial_size))
+                    self.end_headers()
+                    self.wfile.write(archive[partial_size:])
+                elif len(attempts) == 2:
+                    self.send_error(416)
+                else:
+                    super().do_GET()
+
             def log_message(self, format, *args):
                 pass
 
@@ -249,6 +316,8 @@ post_install() { printf 'post:%s\\n' "$1" >> /events; }
 
             res = self.run_axon('get', '--noconfirm', '--parallel', '3', 'multi-a', 'multi-b', 'multi-c')
             self.assertIn('Retrieving 3 packages (3 concurrent downloads)...', res.stdout)
+            self.assertEqual(requests['/multi-a.tar'], [None, f'bytes={partial_size}-'])
+            self.assertEqual(requests['/multi-b.tar'], [None, f'bytes={partial_size}-', None])
             self.assertEqual((self.root / 'usr/share/multi-a').read_text(), 'data-a')
             self.assertEqual((self.root / 'usr/share/multi-b').read_text(), 'data-b')
             self.assertEqual((self.root / 'usr/share/multi-c').read_text(), 'data-c')
@@ -273,6 +342,12 @@ post_install() { printf 'post:%s\\n' "$1" >> /events; }
             self.assertIn('Retrieving 2 packages (2 concurrent downloads)...', res2.stdout)
             self.assertEqual((self.root / 'usr/share/multi-d').read_text(), 'data-d')
             self.assertEqual((self.root / 'usr/share/multi-e').read_text(), 'data-e')
+
+            with self.manifest.open('a') as stream:
+                stream.write(f'ascension-kernel|3.0|42|http://127.0.0.1:{port}/missing-kernel.tar|fixture|\n')
+            missing = self.run_axon('get', '--noconfirm', 'ascension-kernel', success=False)
+            self.assertIn('failed to download package archive for ascension-kernel: HTTP 404', missing.stderr)
+            self.assertIn("run 'axon sync', then retry", missing.stderr)
         finally:
             server.shutdown()
             server.server_close()
