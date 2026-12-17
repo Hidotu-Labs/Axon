@@ -5,12 +5,81 @@
 #include "axon/color.h"
 #include <curl/curl.h>
 #include <errno.h>
+#include <netdb.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+#define IP_FAMILY_CACHE_SIZE 64
+
+typedef struct {
+    char *host;
+    bool has_ipv4;
+} ip_family_cache_entry_t;
+
+static ip_family_cache_entry_t ip_family_cache[IP_FAMILY_CACHE_SIZE];
+
+static void url_hostname(const char *url, char *out, size_t out_len) {
+    out[0] = '\0';
+    if (!url) return;
+    const char *scheme = strstr(url, "://");
+    const char *host = scheme ? scheme + 3 : url;
+    const char *authority_end = strchr(host, '/');
+    const char *at = strchr(host, '@');
+    if (at && (!authority_end || at < authority_end)) host = at + 1;
+    size_t len = authority_end ? (size_t)(authority_end - host) : strlen(host);
+    if (len > 0 && host[0] == '[') {
+        const char *close = memchr(host, ']', len);
+        if (close) {
+            size_t inner = (size_t)(close - host - 1);
+            if (inner >= out_len) inner = out_len - 1;
+            memcpy(out, host + 1, inner);
+            out[inner] = '\0';
+            return;
+        }
+    }
+    const char *colon = memchr(host, ':', len);
+    if (colon) len = (size_t)(colon - host);
+    if (len >= out_len) len = out_len - 1;
+    memcpy(out, host, len);
+    out[len] = '\0';
+}
+
+/* Prefer IPv4 when the host is dual-stack. Some IPv6 routes are reachable
+ * but extremely slow, which makes otherwise fast mirrors crawl. IPv6-only
+ * hosts still work. */
+static long preferred_ipresolve(const char *url) {
+    char host[256];
+    url_hostname(url, host, sizeof(host));
+    if (!host[0]) return CURL_IPRESOLVE_WHATEVER;
+
+    for (size_t i = 0; i < IP_FAMILY_CACHE_SIZE; i++) {
+        if (ip_family_cache[i].host && strcmp(ip_family_cache[i].host, host) == 0) {
+            return ip_family_cache[i].has_ipv4 ? CURL_IPRESOLVE_V4 : CURL_IPRESOLVE_WHATEVER;
+        }
+    }
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *result = NULL;
+    bool has_ipv4 = getaddrinfo(host, NULL, &hints, &result) == 0 && result != NULL;
+    if (result) freeaddrinfo(result);
+
+    for (size_t i = 0; i < IP_FAMILY_CACHE_SIZE; i++) {
+        if (!ip_family_cache[i].host) {
+            ip_family_cache[i].host = strdup(host);
+            ip_family_cache[i].has_ipv4 = has_ipv4;
+            break;
+        }
+    }
+    return has_ipv4 ? CURL_IPRESOLVE_V4 : CURL_IPRESOLVE_WHATEVER;
+}
 
 int axon_mkdir_p(const char *path, mode_t mode) {
     if (!path || !*path) return -1;
@@ -166,6 +235,7 @@ int axon_download_file(const char *url, const char *dest_path, const char *displ
     };
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_IPRESOLVE, preferred_ipresolve(url));
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_file_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -314,6 +384,7 @@ static int start_download_task(CURLM *multi, axon_download_task_t *task, bool is
 
     const char *url = task->urls[task->current_url_idx];
     curl_easy_setopt(easy, CURLOPT_URL, url);
+    curl_easy_setopt(easy, CURLOPT_IPRESOLVE, preferred_ipresolve(url));
     curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, write_file_cb);
     curl_easy_setopt(easy, CURLOPT_WRITEDATA, fp);
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 1L);
