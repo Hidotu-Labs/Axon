@@ -76,6 +76,9 @@ typedef struct {
     bool ip_fallback;
     bool family_switched;
     long active_ipresolve;
+    long forced_ipresolve;
+    unsigned int reconnect_attempts;
+    unsigned int recovery_attempts;
     int64_t sample_ms;
     int64_t sample_bytes;
     char part_path[2048];
