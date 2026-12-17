@@ -353,7 +353,7 @@ post_install() { printf 'post:%s\\n' "$1" >> /events; }
             server.shutdown()
             server.server_close()
 
-    def test_ipv4_preference_falls_back_to_ipv6_only_server(self):
+    def test_ipv6_only_server_is_downloadable(self):
         server_dir = self.base / 'v6_server'
         server_dir.mkdir()
         archive = server_dir / 'v6-pkg.tar'
@@ -388,12 +388,11 @@ post_install() { printf 'post:%s\\n' "$1" >> /events; }
         self.addCleanup(server.shutdown)
         port = server.server_address[1]
 
-        # localhost has an IPv4 A record, so Axon first tries the preferred
-        # IPv4 family and must retry dual-stack when only IPv6 is listening.
+        # localhost has both A and AAAA records; Happy Eyeballs must fall back
+        # to IPv6 when only IPv6 is listening.
         with self.manifest.open('a') as stream:
             stream.write(f'v6-pkg|1.0|{archive.stat().st_size}|http://localhost:{port}/{archive.name}|fixture|\n')
-        result = self.run_axon('get', '--noconfirm', '--keep-cache', 'v6-pkg')
-        self.assertIn('using alternate address family', result.stdout)
+        self.run_axon('get', '--noconfirm', '--keep-cache', 'v6-pkg')
         self.assertEqual((self.root / 'usr/share/v6-pkg').read_text(), 'ipv6-fallback')
 
     def test_manifest_empty_depends_sha256_verification(self):

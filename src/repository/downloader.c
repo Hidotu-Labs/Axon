@@ -14,11 +14,16 @@
 #include <time.h>
 #include <unistd.h>
 
-#define IP_FAMILY_CACHE_SIZE 64
+#define IP_FAMILY_CACHE_SIZE 128
+#define SLOW_DOWNLOAD_WINDOW_MS 2000
+#define SLOW_DOWNLOAD_THRESHOLD_BPS (512 * 1024)
 
 typedef struct {
     char *host;
     bool has_ipv4;
+    bool has_ipv6;
+    bool settled;
+    long preference;
 } ip_family_cache_entry_t;
 
 static ip_family_cache_entry_t ip_family_cache[IP_FAMILY_CACHE_SIZE];
@@ -49,36 +54,79 @@ static void url_hostname(const char *url, char *out, size_t out_len) {
     out[len] = '\0';
 }
 
-/* Prefer IPv4 when the host is dual-stack. Some IPv6 routes are reachable
- * but extremely slow, which makes otherwise fast mirrors crawl. IPv6-only
- * hosts still work. */
+static bool host_has_family(const char *host, int family) {
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = family;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *result = NULL;
+    bool found = getaddrinfo(host, NULL, &hints, &result) == 0 && result != NULL;
+    if (result) freeaddrinfo(result);
+    return found;
+}
+
+static ip_family_cache_entry_t *ip_family_cache_for_host(const char *host) {
+    if (!host || !*host) return NULL;
+    for (size_t i = 0; i < IP_FAMILY_CACHE_SIZE; i++) {
+        if (ip_family_cache[i].host && strcmp(ip_family_cache[i].host, host) == 0)
+            return &ip_family_cache[i];
+        if (!ip_family_cache[i].host) {
+            ip_family_cache[i].host = strdup(host);
+            if (!ip_family_cache[i].host) return NULL;
+            ip_family_cache[i].has_ipv4 = host_has_family(host, AF_INET);
+            ip_family_cache[i].has_ipv6 = host_has_family(host, AF_INET6);
+            ip_family_cache[i].settled = false;
+            ip_family_cache[i].preference = CURL_IPRESOLVE_WHATEVER;
+            return &ip_family_cache[i];
+        }
+    }
+    return NULL;
+}
+
+/* Start with libcurl's normal Happy Eyeballs resolution; if a host turns out
+ * to be slow on the chosen family, downloads switch to the other family and
+ * remember the faster choice for the rest of the process. */
 static long preferred_ipresolve(const char *url) {
     char host[256];
     url_hostname(url, host, sizeof(host));
-    if (!host[0]) return CURL_IPRESOLVE_WHATEVER;
+    ip_family_cache_entry_t *entry = ip_family_cache_for_host(host);
+    return entry ? entry->preference : CURL_IPRESOLVE_WHATEVER;
+}
 
-    for (size_t i = 0; i < IP_FAMILY_CACHE_SIZE; i++) {
-        if (ip_family_cache[i].host && strcmp(ip_family_cache[i].host, host) == 0) {
-            return ip_family_cache[i].has_ipv4 ? CURL_IPRESOLVE_V4 : CURL_IPRESOLVE_WHATEVER;
-        }
+static bool host_switch_family(const char *url, bool current_is_ipv6, long *target) {
+    char host[256];
+    url_hostname(url, host, sizeof(host));
+    ip_family_cache_entry_t *entry = ip_family_cache_for_host(host);
+    if (!entry) return false;
+
+    if (entry->preference == CURL_IPRESOLVE_V4) {
+        if (!current_is_ipv6) return false;
+        *target = CURL_IPRESOLVE_V4;
+        return true;
     }
-
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo *result = NULL;
-    bool has_ipv4 = getaddrinfo(host, NULL, &hints, &result) == 0 && result != NULL;
-    if (result) freeaddrinfo(result);
-
-    for (size_t i = 0; i < IP_FAMILY_CACHE_SIZE; i++) {
-        if (!ip_family_cache[i].host) {
-            ip_family_cache[i].host = strdup(host);
-            ip_family_cache[i].has_ipv4 = has_ipv4;
-            break;
-        }
+    if (entry->preference == CURL_IPRESOLVE_V6) {
+        if (current_is_ipv6) return false;
+        *target = CURL_IPRESOLVE_V6;
+        return true;
     }
-    return has_ipv4 ? CURL_IPRESOLVE_V4 : CURL_IPRESOLVE_WHATEVER;
+    if (entry->settled) return false;
+    if (current_is_ipv6) {
+        if (!entry->has_ipv4) return false;
+        *target = CURL_IPRESOLVE_V4;
+        return true;
+    }
+    if (!entry->has_ipv6) return false;
+    *target = CURL_IPRESOLVE_V6;
+    return true;
+}
+
+static void host_set_family_preference(const char *url, long preference) {
+    char host[256];
+    url_hostname(url, host, sizeof(host));
+    ip_family_cache_entry_t *entry = ip_family_cache_for_host(host);
+    if (!entry) return;
+    entry->preference = preference;
+    entry->settled = true;
 }
 
 /* If forcing IPv4 fails before any data arrives (for example on an
@@ -274,11 +322,12 @@ int axon_download_file(const char *url, const char *dest_path, const char *displ
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
-    if (res != CURLE_OK && ipresolve == CURL_IPRESOLVE_V4 &&
+    if (res != CURLE_OK && ipresolve != CURL_IPRESOLVE_WHATEVER &&
         address_family_fallback_retryable(res, http_code) &&
         !ferror(fp) && fflush(fp) == 0 &&
         ftruncate(fileno(fp), 0) == 0 && fseek(fp, 0, SEEK_SET) == 0) {
         clearerr(fp);
+        host_set_family_preference(url, CURL_IPRESOLVE_WHATEVER);
         curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_WHATEVER);
         res = curl_easy_perform(curl);
         http_code = 0;
@@ -409,11 +458,14 @@ static int start_download_task(CURLM *multi, axon_download_task_t *task, bool is
     task->easy = easy;
     task->dlnow = task->resume_from;
     task->dltotal = (int64_t)task->expected_size;
+    task->sample_ms = get_time_ms();
+    task->sample_bytes = task->dlnow;
 
     const char *url = task->urls[task->current_url_idx];
     long ipresolve = preferred_ipresolve(url);
-    if (task->ip_fallback && ipresolve == CURL_IPRESOLVE_V4)
+    if (task->ip_fallback)
         ipresolve = CURL_IPRESOLVE_WHATEVER;
+    task->active_ipresolve = ipresolve;
     curl_easy_setopt(easy, CURLOPT_URL, url);
     curl_easy_setopt(easy, CURLOPT_IPRESOLVE, ipresolve);
     curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, write_file_cb);
@@ -445,7 +497,8 @@ static int start_download_task(CURLM *multi, axon_download_task_t *task, bool is
 
     task->status = 2; /* active */
     if (!is_tty) {
-        if (task->ip_fallback && task->current_url_idx == 0 && task->attempts == 0) {
+        if ((task->ip_fallback || task->family_switched) &&
+            task->current_url_idx == 0 && task->attempts == 0) {
             if (color) {
                 printf("  %s::%s Retrying %s%s%s using alternate address family...\n",
                        ANSI_BOLD_YELLOW, ANSI_RESET, ANSI_BOLD_WHITE, task->display_name ? task->display_name : "package", ANSI_RESET);
@@ -574,6 +627,10 @@ int axon_download_parallel(axon_download_task_t *tasks, size_t task_count, int m
         tasks[i].attempts = 0;
         tasks[i].resume_from = 0;
         tasks[i].ip_fallback = false;
+        tasks[i].family_switched = false;
+        tasks[i].active_ipresolve = CURL_IPRESOLVE_WHATEVER;
+        tasks[i].sample_ms = 0;
+        tasks[i].sample_bytes = 0;
         tasks[i].error[0] = '\0';
         tasks[i].current_url_idx = 0;
         tasks[i].part_path[0] = '\0';
@@ -592,6 +649,7 @@ int axon_download_parallel(axon_download_task_t *tasks, size_t task_count, int m
     int active_count = 0;
     int lines_rendered = 0;
     int64_t last_render_time = 0;
+    int64_t last_speed_check = 0;
 
     while (active_count < max_concurrent && next_task_idx < task_count) {
         axon_download_task_t *t = &tasks[next_task_idx++];
@@ -696,7 +754,7 @@ int axon_download_parallel(axon_download_task_t *tasks, size_t task_count, int m
                                    strncmp(url, "https://", 8) == 0;
                     bool retry_ip_fallback = !task->ip_fallback && !write_error &&
                         task->dlnow == task->resume_from &&
-                        preferred_ipresolve(url) == CURL_IPRESOLVE_V4 &&
+                        task->active_ipresolve != CURL_IPRESOLVE_WHATEVER &&
                         address_family_fallback_retryable(result, http_code);
                     bool retry_same = task->retry_package && !write_error &&
                         task->attempts < 10 &&
@@ -704,6 +762,7 @@ int axon_download_parallel(axon_download_task_t *tasks, size_t task_count, int m
                          (result == CURLE_HTTP_RETURNED_ERROR && http_code == 429));
 
                     if (retry_ip_fallback) {
+                        host_set_family_preference(url, CURL_IPRESOLVE_WHATEVER);
                         unlink(task->part_path);
                         task->resume_from = 0;
                         task->ip_fallback = true;
@@ -739,6 +798,7 @@ int axon_download_parallel(axon_download_task_t *tasks, size_t task_count, int m
                             task->attempts = 0;
                             task->current_url_idx++;
                             task->ip_fallback = false;
+                            task->family_switched = false;
                         }
                         if (task->current_url_idx < task->url_count) {
                             if (start_download_task(multi, task, is_tty, color) != 0) {
@@ -768,32 +828,97 @@ int axon_download_parallel(axon_download_task_t *tasks, size_t task_count, int m
                     }
                 }
 
-                while (active_count < max_concurrent && next_task_idx < task_count) {
-                    axon_download_task_t *next_t = &tasks[next_task_idx++];
-                    int empty_slot = -1;
-                    for (int s = 0; s < max_concurrent; s++) {
-                        if (!slots[s]) {
-                            empty_slot = s;
-                            break;
-                        }
-                    }
-                    if (empty_slot >= 0 && start_download_task(multi, next_t, is_tty, color) == 0) {
-                        slots[empty_slot] = next_t;
-                        active_count++;
-                        curl_multi_perform(multi, &still_running);
-                    } else {
-                        next_t->status = -1;
-                        completed_count++;
-                    }
+            }
+        }
+
+        int64_t now_ms = get_time_ms();
+        if (now_ms - last_speed_check >= 250) {
+            last_speed_check = now_ms;
+            for (int s = 0; s < max_concurrent; s++) {
+                axon_download_task_t *task = slots[s];
+                if (!task || task->status != 2 || !task->easy || task->family_switched)
+                    continue;
+                if (!task->urls || task->current_url_idx >= task->url_count)
+                    continue;
+                const char *url = task->urls[task->current_url_idx];
+                if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0)
+                    continue;
+                int64_t elapsed = now_ms - task->sample_ms;
+                if (elapsed < SLOW_DOWNLOAD_WINDOW_MS)
+                    continue;
+                int64_t delta = task->dlnow - task->sample_bytes;
+                if (delta < 0) delta = 0;
+                int64_t bps = delta * 1000 / elapsed;
+                if (bps >= SLOW_DOWNLOAD_THRESHOLD_BPS) {
+                    task->sample_ms = now_ms;
+                    task->sample_bytes = task->dlnow;
+                    continue;
+                }
+
+                char *primary_ip = NULL;
+                curl_easy_getinfo((CURL *)task->easy, CURLINFO_PRIMARY_IP, &primary_ip);
+                if (!primary_ip || !*primary_ip)
+                    continue;
+                bool current_is_ipv6 = strchr(primary_ip, ':') != NULL;
+                long target = CURL_IPRESOLVE_WHATEVER;
+                if (!host_switch_family(url, current_is_ipv6, &target))
+                    continue;
+
+                struct stat partial;
+                if (task->expected_size > 0 &&
+                    stat(task->part_path, &partial) == 0 &&
+                    (size_t)partial.st_size >= task->expected_size)
+                    continue;
+
+                curl_multi_remove_handle(multi, (CURL *)task->easy);
+                curl_easy_cleanup((CURL *)task->easy);
+                task->easy = NULL;
+                if (task->fp) {
+                    fclose(task->fp);
+                    task->fp = NULL;
+                }
+                if (stat(task->part_path, &partial) == 0 && partial.st_size > 0) {
+                    task->resume_from = partial.st_size;
+                } else {
+                    unlink(task->part_path);
+                    task->resume_from = 0;
+                }
+                task->family_switched = true;
+                host_set_family_preference(url, target);
+                if (start_download_task(multi, task, is_tty, color) != 0) {
+                    task->status = -1;
+                    completed_count++;
+                    active_count--;
+                    slots[s] = NULL;
+                } else {
+                    curl_multi_perform(multi, &still_running);
                 }
             }
         }
 
+        while (active_count < max_concurrent && next_task_idx < task_count) {
+            axon_download_task_t *next_t = &tasks[next_task_idx++];
+            int empty_slot = -1;
+            for (int s = 0; s < max_concurrent; s++) {
+                if (!slots[s]) {
+                    empty_slot = s;
+                    break;
+                }
+            }
+            if (empty_slot >= 0 && start_download_task(multi, next_t, is_tty, color) == 0) {
+                slots[empty_slot] = next_t;
+                active_count++;
+                curl_multi_perform(multi, &still_running);
+            } else {
+                next_t->status = -1;
+                completed_count++;
+            }
+        }
+
         if (is_tty) {
-            int64_t now = get_time_ms();
-            if (now - last_render_time >= 100 || completed_count == task_count) {
+            if (now_ms - last_render_time >= 100 || completed_count == task_count) {
                 render_slots(slots, max_concurrent, &lines_rendered, color, task_count);
-                last_render_time = now;
+                last_render_time = now_ms;
             }
         }
     }

@@ -74,6 +74,10 @@ typedef struct {
     unsigned int attempts;
     int64_t resume_from;
     bool ip_fallback;
+    bool family_switched;
+    long active_ipresolve;
+    int64_t sample_ms;
+    int64_t sample_bytes;
     char part_path[2048];
     FILE *fp;
     void *easy;
