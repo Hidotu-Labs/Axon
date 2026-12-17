@@ -87,7 +87,7 @@ FILE *axon_hook_manifest_open(char **manifest_path) {
 
 int axon_hook_manifest_package(FILE *manifest, const axon_config_t *cfg,
                                const axon_package_t *pkg) {
-    const char *op = axon_db_is_installed(cfg, pkg->name) ? "Upgrade" : "Install";
+    const char *op = axon_db_package_installed(cfg, pkg->name) ? "Upgrade" : "Install";
     return fprintf(manifest, "Package\t%s\t%s\t%s\n", op, pkg->name, pkg->version) < 0 ? -1 : 0;
 }
 

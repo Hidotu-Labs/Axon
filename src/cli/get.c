@@ -325,6 +325,8 @@ int cmd_get(int argc, char **argv, const axon_config_t *cfg) {
         }
     }
 
+    char *hook_manifest = NULL;
+
     /* Phase 2: Pre-Commit Conflict Checking across all downloaded packages */
     if (overwrite) {
         if (cfg->color) {
@@ -340,14 +342,29 @@ int cmd_get(int argc, char **argv, const axon_config_t *cfg) {
             printf(":: Checking for file conflicts...\n");
         }
 
+        FILE *manifest = no_hooks ? NULL : axon_hook_manifest_open(&hook_manifest);
+        if (!no_hooks && !manifest) {
+            overall_status = 1;
+            goto finish_transaction;
+        }
+        axon_ownership_index_t ownership = {0};
         bool has_conflicts = false;
         for (size_t i = 0; i < to_install->count; i++) {
             axon_package_t *pkg = to_install->packages[i];
-            if (!downloaded_paths[i]) continue;
+            if (!downloaded_paths[i]) {
+                if (manifest) has_conflicts = true;
+                continue;
+            }
+            if (manifest && axon_hook_manifest_package(manifest, &local_cfg, pkg) != 0) {
+                has_conflicts = true;
+                break;
+            }
 
             char **conflicts = NULL;
             size_t conflict_count = 0;
-            if (axon_archive_check_conflicts(downloaded_paths[i], local_cfg.root_dir, pkg->name, &local_cfg, &conflicts, &conflict_count) != 0)
+            if (axon_archive_check_conflicts_indexed(downloaded_paths[i], local_cfg.root_dir,
+                                                     pkg->name, &local_cfg, &ownership, manifest,
+                                                     &conflicts, &conflict_count) != 0)
                 has_conflicts = true;
             if (conflict_count > 0) {
                 has_conflicts = true;
@@ -369,6 +386,8 @@ int cmd_get(int argc, char **argv, const axon_config_t *cfg) {
             }
         }
 
+        axon_ownership_index_free(&ownership);
+        if (manifest && fclose(manifest) != 0) has_conflicts = true;
         if (has_conflicts) {
             if (cfg->color) {
                 fprintf(stderr, "%serror:%s aborting transaction: no files were written to disk\n", ANSI_BOLD_RED, ANSI_RESET);
@@ -378,20 +397,11 @@ int cmd_get(int argc, char **argv, const axon_config_t *cfg) {
                 fprintf(stderr, "error: aborting transaction: no files were written to disk\n");
                 fprintf(stderr, "note: use '--overwrite' to allow overwriting conflicting files\n");
             }
-            if (!keep_cache) {
-                for (size_t i = 0; i < to_install->count; i++) {
-                    if (downloaded_paths[i]) unlink(downloaded_paths[i]);
-                }
-            }
-            for (size_t i = 0; i < to_install->count; i++) free(downloaded_paths[i]);
-            free(downloaded_paths);
-            axon_pkg_list_free(to_install);
-            axon_repo_mgr_free(&mgr);
-            return 1;
+            overall_status = 1;
+            goto finish_transaction;
         }
     }
 
-    char *hook_manifest = NULL;
     if (!no_hooks && axon_hooks(&local_cfg, to_install, downloaded_paths, "PreTransaction", &hook_manifest) != 0) {
         overall_status = 1;
         goto finish_transaction;

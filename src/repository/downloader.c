@@ -432,7 +432,7 @@ static void render_slots(axon_download_task_t **slots, int num_slots, int *lines
                            ANSI_BOLD_WHITE, percent, ANSI_RESET);
                 } else {
                     printf("  %-24.24s %8s / %-8s [%s] %3d%%\033[K\n",
-                           t->display_name, now_str, tot_str, bar, percent);
+                           name, now_str, tot_str, bar, percent);
                 }
             } else {
                 if (color) {
@@ -618,6 +618,8 @@ int axon_download_parallel(axon_download_task_t *tasks, size_t task_count, int m
                                     break;
                                 }
                             }
+                        } else {
+                            curl_multi_perform(multi, &still_running);
                         }
                     } else {
                         task->status = -1;
@@ -655,7 +657,7 @@ int axon_download_parallel(axon_download_task_t *tasks, size_t task_count, int m
 
         if (is_tty) {
             int64_t now = get_time_ms();
-            if (now - last_render_time >= 60 || completed_count == task_count) {
+            if (now - last_render_time >= 100 || completed_count == task_count) {
                 render_slots(slots, max_concurrent, &lines_rendered, color, task_count);
                 last_render_time = now;
             }

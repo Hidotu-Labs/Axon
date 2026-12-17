@@ -100,13 +100,28 @@ static void sha256_init(sha256_ctx_t *ctx) {
 }
 
 static void sha256_update(sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
-    for (size_t i = 0; i < len; i++) {
-        ctx->data[ctx->datalen++] = data[i];
+    size_t offset = 0;
+    if (ctx->datalen > 0) {
+        size_t need = 64 - ctx->datalen;
+        size_t take = len < need ? len : need;
+        memcpy(ctx->data + ctx->datalen, data, take);
+        ctx->datalen += take;
+        offset += take;
         if (ctx->datalen == 64) {
             sha256_transform(ctx, ctx->data);
             ctx->bitlen += 512;
             ctx->datalen = 0;
         }
+    }
+    while (offset + 64 <= len) {
+        sha256_transform(ctx, data + offset);
+        ctx->bitlen += 512;
+        offset += 64;
+    }
+    if (offset < len) {
+        size_t remaining = len - offset;
+        memcpy(ctx->data, data + offset, remaining);
+        ctx->datalen = remaining;
     }
 }
 

@@ -149,35 +149,44 @@ static void get_axon_legacy_dir(const axon_config_t *cfg, char *out_buf, size_t 
     }
 }
 
-bool axon_db_is_installed(const axon_config_t *cfg, const char *pkgname) {
+bool axon_db_package_installed(const axon_config_t *cfg, const char *pkgname) {
     if (!pkgname) return false;
 
-    /* 1. Check primary local database (cfg->db_path/local) */
     char primary_local[512] = {0};
     if (cfg && cfg->db_path) {
         snprintf(primary_local, sizeof(primary_local), "%s/local", cfg->db_path);
-        if (dir_has_package(primary_local, pkgname)) {
+        if (dir_has_package(primary_local, pkgname)) return true;
+    }
+
+    char secondary_local[512];
+    get_pacman_local_dir(cfg, secondary_local, sizeof(secondary_local));
+    if (strcmp(primary_local, secondary_local) == 0) {
+        get_axon_legacy_dir(cfg, secondary_local, sizeof(secondary_local));
+    }
+    return strcmp(primary_local, secondary_local) != 0 &&
+           dir_has_package(secondary_local, pkgname);
+}
+
+bool axon_db_is_installed(const axon_config_t *cfg, const char *pkgname) {
+    if (!pkgname) return false;
+    if (axon_db_package_installed(cfg, pkgname)) return true;
+
+    /* 3. Check provides in primary local db */
+    char primary_local[512] = {0};
+    if (cfg && cfg->db_path) {
+        snprintf(primary_local, sizeof(primary_local), "%s/local", cfg->db_path);
+        if (primary_local[0] && dir_provides_package(primary_local, pkgname)) {
             return true;
         }
     }
 
-    /* 2. Check secondary/fallback database */
+    /* 4. Check provides in secondary local db */
     char secondary_local[512];
     get_pacman_local_dir(cfg, secondary_local, sizeof(secondary_local));
     if (strcmp(primary_local, secondary_local) == 0) {
         get_axon_legacy_dir(cfg, secondary_local, sizeof(secondary_local));
     }
 
-    if (strcmp(primary_local, secondary_local) != 0 && dir_has_package(secondary_local, pkgname)) {
-        return true;
-    }
-
-    /* 3. Check provides in primary local db */
-    if (primary_local[0] && dir_provides_package(primary_local, pkgname)) {
-        return true;
-    }
-
-    /* 4. Check provides in secondary local db */
     if (strcmp(primary_local, secondary_local) != 0 && dir_provides_package(secondary_local, pkgname)) {
         return true;
     }

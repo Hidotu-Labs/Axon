@@ -12,6 +12,8 @@ extern "C" {
 /* Local database operations */
 int axon_db_init(const axon_config_t *cfg);
 bool axon_db_is_installed(const axon_config_t *cfg, const char *pkgname);
+/* Exact package-name check that does not scan installed packages for Provides. */
+bool axon_db_package_installed(const axon_config_t *cfg, const char *pkgname);
 axon_package_t *axon_db_get_installed(const axon_config_t *cfg, const char *pkgname);
 int axon_db_list_installed(const axon_config_t *cfg, axon_pkg_list_t *list);
 int axon_db_record_install(const axon_config_t *cfg, const axon_package_t *pkg, const char **files, size_t file_count);

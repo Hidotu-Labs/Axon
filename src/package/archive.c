@@ -216,6 +216,7 @@ int axon_archive_extract_pkg(const char *archive_path, const char *dest_dir, cha
         *out_files = NULL;
         *out_count = 0;
     }
+    size_t out_capacity = 0;
 
     char target_path[4096];
     while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
@@ -273,11 +274,17 @@ int axon_archive_extract_pkg(const char *archive_path, const char *dest_dir, cha
             } else {
                 snprintf(rec_path, sizeof(rec_path), "%s", current_path);
             }
-            char **new_files = realloc(*out_files, sizeof(char *) * (*out_count + 1));
-            if (new_files) {
-                *out_files = new_files;
+            if (*out_count == out_capacity) {
+                size_t new_capacity = out_capacity ? out_capacity * 2 : 64;
+                char **new_files = realloc(*out_files, sizeof(char *) * new_capacity);
+                if (new_files) {
+                    *out_files = new_files;
+                    out_capacity = new_capacity;
+                }
+            }
+            if (*out_count < out_capacity) {
                 (*out_files)[*out_count] = strdup(rec_path);
-                (*out_count)++;
+                if ((*out_files)[*out_count]) (*out_count)++;
             }
         }
 

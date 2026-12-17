@@ -40,6 +40,53 @@ typedef struct {
     char full_path[PATH_MAX];
 } hook_entry_t;
 
+typedef struct {
+    const char **keys;
+    size_t capacity;
+    size_t count;
+} string_set_t;
+
+static size_t string_hash(const char *text) {
+    size_t hash = (size_t)1469598103934665603ULL;
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+        hash ^= *p;
+        hash *= (size_t)1099511628211ULL;
+    }
+    return hash;
+}
+
+static void string_set_free(string_set_t *set) {
+    free(set->keys);
+    *set = (string_set_t){0};
+}
+
+static bool string_set_insert(string_set_t *set, const char *key) {
+    if (!set->capacity || (set->count + 1) * 10 >= set->capacity * 7) {
+        size_t new_cap = set->capacity ? set->capacity * 2 : 64;
+        const char **new_keys = calloc(new_cap, sizeof(*new_keys));
+        if (!new_keys) return false;
+        for (size_t i = 0; i < set->capacity; i++) {
+            const char *existing = set->keys[i];
+            if (!existing) continue;
+            size_t slot = string_hash(existing) & (new_cap - 1);
+            while (new_keys[slot]) slot = (slot + 1) & (new_cap - 1);
+            new_keys[slot] = existing;
+        }
+        free(set->keys);
+        set->keys = new_keys;
+        set->capacity = new_cap;
+    }
+
+    size_t slot = string_hash(key) & (set->capacity - 1);
+    while (set->keys[slot]) {
+        if (strcmp(set->keys[slot], key) == 0) return false;
+        slot = (slot + 1) & (set->capacity - 1);
+    }
+    set->keys[slot] = key;
+    set->count++;
+    return true;
+}
+
 static int compare_hook_entries(const void *a, const void *b) {
     const hook_entry_t *ha = (const hook_entry_t *)a;
     const hook_entry_t *hb = (const hook_entry_t *)b;
@@ -95,6 +142,7 @@ int axon_run_hooks(const axon_config_t *cfg, const char *manifest_file, const ch
 
     manifest_record_t *records = NULL;
     size_t record_count = 0;
+    size_t record_capacity = 0;
     char line[2048];
 
     while (fgets(line, sizeof(line), mf)) {
@@ -107,9 +155,13 @@ int axon_run_hooks(const axon_config_t *cfg, const char *manifest_file, const ch
         char *v = strtok(NULL, "\t");
         if (!t || !o || !v) continue;
 
-        manifest_record_t *new_r = realloc(records, sizeof(manifest_record_t) * (record_count + 1));
-        if (!new_r) break;
-        records = new_r;
+        if (record_count == record_capacity) {
+            size_t new_capacity = record_capacity ? record_capacity * 2 : 64;
+            manifest_record_t *new_r = realloc(records, sizeof(manifest_record_t) * new_capacity);
+            if (!new_r) break;
+            records = new_r;
+            record_capacity = new_capacity;
+        }
 
         /* Map 'File' -> 'Path' */
         if (strcmp(t, "File") == 0) t = "Path";
@@ -316,6 +368,7 @@ int axon_run_hooks(const axon_config_t *cfg, const char *manifest_file, const ch
         /* Match triggers against manifest records */
         char **matched_targets = NULL;
         size_t matched_count = 0;
+        string_set_t matched_set = {0};
 
         for (size_t t = 0; t < trigger_count; t++) {
             hook_trigger_t *trig = &triggers[t];
@@ -341,27 +394,18 @@ int axon_run_hooks(const axon_config_t *cfg, const char *manifest_file, const ch
                     }
                 }
 
-                if (selected) {
-                    /* Check if duplicate */
-                    bool dup = false;
-                    for (size_t m = 0; m < matched_count; m++) {
-                        if (strcmp(matched_targets[m], records[r].value) == 0) {
-                            dup = true;
-                            break;
-                        }
-                    }
-                    if (!dup) {
-                        char **nm = realloc(matched_targets, sizeof(char *) * (matched_count + 1));
-                        if (nm) {
-                            matched_targets = nm;
-                            matched_targets[matched_count++] = strdup(records[r].value);
-                        }
+                if (selected && string_set_insert(&matched_set, records[r].value)) {
+                    char **nm = realloc(matched_targets, sizeof(char *) * (matched_count + 1));
+                    if (nm) {
+                        matched_targets = nm;
+                        matched_targets[matched_count++] = strdup(records[r].value);
                     }
                 }
             }
         }
 
         if (matched_count == 0) {
+            string_set_free(&matched_set);
             free(action.description); free(action.when); free(action.exec);
             for (size_t d = 0; d < action.depends_count; d++) free(action.depends[d]);
             free(action.depends);
@@ -424,6 +468,7 @@ int axon_run_hooks(const axon_config_t *cfg, const char *manifest_file, const ch
             if (strcmp(phase, "PreTransaction") == 0 && action.abort_on_fail) {
                 for (size_t m = 0; m < matched_count; m++) free(matched_targets[m]);
                 free(matched_targets);
+                string_set_free(&matched_set);
                 free(action.description); free(action.when); free(action.exec);
                 for (size_t d = 0; d < action.depends_count; d++) free(action.depends[d]);
                 free(action.depends);
@@ -441,6 +486,7 @@ int axon_run_hooks(const axon_config_t *cfg, const char *manifest_file, const ch
 
         for (size_t m = 0; m < matched_count; m++) free(matched_targets[m]);
         free(matched_targets);
+        string_set_free(&matched_set);
         free(action.description); free(action.when); free(action.exec);
         for (size_t d = 0; d < action.depends_count; d++) free(action.depends[d]);
         free(action.depends);
