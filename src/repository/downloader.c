@@ -81,6 +81,22 @@ static long preferred_ipresolve(const char *url) {
     return has_ipv4 ? CURL_IPRESOLVE_V4 : CURL_IPRESOLVE_WHATEVER;
 }
 
+/* If forcing IPv4 fails before any data arrives (for example on an
+ * IPv6-only network that still has a stale/host A record), retry the same
+ * URL with the normal dual-stack resolver instead of failing outright. */
+static bool address_family_fallback_retryable(CURLcode result, long http_code) {
+    if (http_code != 0) return false;
+    switch (result) {
+    case CURLE_COULDNT_RESOLVE_HOST:
+    case CURLE_COULDNT_CONNECT:
+    case CURLE_SSL_CONNECT_ERROR:
+    case CURLE_OPERATION_TIMEDOUT:
+        return true;
+    default:
+        return false;
+    }
+}
+
 int axon_mkdir_p(const char *path, mode_t mode) {
     if (!path || !*path) return -1;
 
@@ -234,8 +250,9 @@ int axon_download_file(const char *url, const char *dest_path, const char *displ
         .last_dlnow = 0
     };
 
+    long ipresolve = preferred_ipresolve(url);
     curl_easy_setopt(curl, CURLOPT_URL, url);
-    curl_easy_setopt(curl, CURLOPT_IPRESOLVE, preferred_ipresolve(url));
+    curl_easy_setopt(curl, CURLOPT_IPRESOLVE, ipresolve);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_file_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -256,6 +273,17 @@ int axon_download_file(const char *url, const char *dest_path, const char *displ
     CURLcode res = curl_easy_perform(curl);
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+
+    if (res != CURLE_OK && ipresolve == CURL_IPRESOLVE_V4 &&
+        address_family_fallback_retryable(res, http_code) &&
+        !ferror(fp) && fflush(fp) == 0 &&
+        ftruncate(fileno(fp), 0) == 0 && fseek(fp, 0, SEEK_SET) == 0) {
+        clearerr(fp);
+        curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_WHATEVER);
+        res = curl_easy_perform(curl);
+        http_code = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    }
 
     fclose(fp);
     curl_easy_cleanup(curl);
@@ -383,8 +411,11 @@ static int start_download_task(CURLM *multi, axon_download_task_t *task, bool is
     task->dltotal = (int64_t)task->expected_size;
 
     const char *url = task->urls[task->current_url_idx];
+    long ipresolve = preferred_ipresolve(url);
+    if (task->ip_fallback && ipresolve == CURL_IPRESOLVE_V4)
+        ipresolve = CURL_IPRESOLVE_WHATEVER;
     curl_easy_setopt(easy, CURLOPT_URL, url);
-    curl_easy_setopt(easy, CURLOPT_IPRESOLVE, preferred_ipresolve(url));
+    curl_easy_setopt(easy, CURLOPT_IPRESOLVE, ipresolve);
     curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, write_file_cb);
     curl_easy_setopt(easy, CURLOPT_WRITEDATA, fp);
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 1L);
@@ -414,7 +445,14 @@ static int start_download_task(CURLM *multi, axon_download_task_t *task, bool is
 
     task->status = 2; /* active */
     if (!is_tty) {
-        if (task->current_url_idx == 0 && task->attempts == 0) {
+        if (task->ip_fallback && task->current_url_idx == 0 && task->attempts == 0) {
+            if (color) {
+                printf("  %s::%s Retrying %s%s%s using alternate address family...\n",
+                       ANSI_BOLD_YELLOW, ANSI_RESET, ANSI_BOLD_WHITE, task->display_name ? task->display_name : "package", ANSI_RESET);
+            } else {
+                printf("  :: Retrying %s using alternate address family...\n", task->display_name ? task->display_name : "package");
+            }
+        } else if (task->current_url_idx == 0 && task->attempts == 0) {
             if (color) {
                 printf("  %s::%s Downloading %s%s%s...\n",
                        ANSI_BOLD_BLUE, ANSI_RESET, ANSI_BOLD_WHITE, task->display_name ? task->display_name : "package", ANSI_RESET);
@@ -535,6 +573,7 @@ int axon_download_parallel(axon_download_task_t *tasks, size_t task_count, int m
         tasks[i].retryable = false;
         tasks[i].attempts = 0;
         tasks[i].resume_from = 0;
+        tasks[i].ip_fallback = false;
         tasks[i].error[0] = '\0';
         tasks[i].current_url_idx = 0;
         tasks[i].part_path[0] = '\0';
@@ -655,30 +694,19 @@ int axon_download_parallel(axon_download_task_t *tasks, size_t task_count, int m
                     const char *url = task->urls[task->current_url_idx];
                     bool is_http = strncmp(url, "http://", 7) == 0 ||
                                    strncmp(url, "https://", 8) == 0;
+                    bool retry_ip_fallback = !task->ip_fallback && !write_error &&
+                        task->dlnow == task->resume_from &&
+                        preferred_ipresolve(url) == CURL_IPRESOLVE_V4 &&
+                        address_family_fallback_retryable(result, http_code);
                     bool retry_same = task->retry_package && !write_error &&
                         task->attempts < 10 &&
                         (task->retryable || range_rejected ||
                          (result == CURLE_HTTP_RETURNED_ERROR && http_code == 429));
 
-                    /* Keep partial package data only for another attempt at the same URL. */
-                    struct stat partial;
-                    if (retry_same && is_http && !range_rejected &&
-                        (http_code == 200 || http_code == 206) &&
-                        stat(task->part_path, &partial) == 0 && partial.st_size > 0 &&
-                        (task->expected_size == 0 || (size_t)partial.st_size < task->expected_size)) {
-                        task->resume_from = partial.st_size;
-                    } else {
+                    if (retry_ip_fallback) {
                         unlink(task->part_path);
                         task->resume_from = 0;
-                    }
-
-                    if (retry_same) {
-                        task->attempts++;
-                    } else {
-                        task->attempts = 0;
-                        task->current_url_idx++;
-                    }
-                    if (task->current_url_idx < task->url_count) {
+                        task->ip_fallback = true;
                         if (start_download_task(multi, task, is_tty, color) != 0) {
                             task->status = -1;
                             completed_count++;
@@ -693,13 +721,48 @@ int axon_download_parallel(axon_download_task_t *tasks, size_t task_count, int m
                             curl_multi_perform(multi, &still_running);
                         }
                     } else {
-                        task->status = -1;
-                        completed_count++;
-                        active_count--;
-                        for (int s = 0; s < max_concurrent; s++) {
-                            if (slots[s] == task) {
-                                slots[s] = NULL;
-                                break;
+                        /* Keep partial package data only for another attempt at the same URL. */
+                        struct stat partial;
+                        if (retry_same && is_http && !range_rejected &&
+                            (http_code == 200 || http_code == 206) &&
+                            stat(task->part_path, &partial) == 0 && partial.st_size > 0 &&
+                            (task->expected_size == 0 || (size_t)partial.st_size < task->expected_size)) {
+                            task->resume_from = partial.st_size;
+                        } else {
+                            unlink(task->part_path);
+                            task->resume_from = 0;
+                        }
+
+                        if (retry_same) {
+                            task->attempts++;
+                        } else {
+                            task->attempts = 0;
+                            task->current_url_idx++;
+                            task->ip_fallback = false;
+                        }
+                        if (task->current_url_idx < task->url_count) {
+                            if (start_download_task(multi, task, is_tty, color) != 0) {
+                                task->status = -1;
+                                completed_count++;
+                                active_count--;
+                                for (int s = 0; s < max_concurrent; s++) {
+                                    if (slots[s] == task) {
+                                        slots[s] = NULL;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                curl_multi_perform(multi, &still_running);
+                            }
+                        } else {
+                            task->status = -1;
+                            completed_count++;
+                            active_count--;
+                            for (int s = 0; s < max_concurrent; s++) {
+                                if (slots[s] == task) {
+                                    slots[s] = NULL;
+                                    break;
+                                }
                             }
                         }
                     }

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import tarfile
 import tempfile
@@ -351,6 +352,49 @@ post_install() { printf 'post:%s\\n' "$1" >> /events; }
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_ipv4_preference_falls_back_to_ipv6_only_server(self):
+        server_dir = self.base / 'v6_server'
+        server_dir.mkdir()
+        archive = server_dir / 'v6-pkg.tar'
+        with tarfile.open(archive, 'w') as tar:
+            payload = b'ipv6-fallback'
+            entry = tarfile.TarInfo('usr/share/v6-pkg')
+            entry.size = len(payload)
+            entry.mode = 0o644
+            tar.addfile(entry, io.BytesIO(payload))
+        archive_bytes = archive.read_bytes()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(archive_bytes)))
+                self.end_headers()
+                self.wfile.write(archive_bytes)
+
+            def log_message(self, format, *args):
+                pass
+
+        class IPv6Server(http.server.ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+
+        try:
+            server = IPv6Server(('::1', 0), Handler)
+        except OSError:
+            self.skipTest('IPv6 loopback is unavailable')
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+
+        # localhost has an IPv4 A record, so Axon first tries the preferred
+        # IPv4 family and must retry dual-stack when only IPv6 is listening.
+        with self.manifest.open('a') as stream:
+            stream.write(f'v6-pkg|1.0|{archive.stat().st_size}|http://localhost:{port}/{archive.name}|fixture|\n')
+        result = self.run_axon('get', '--noconfirm', '--keep-cache', 'v6-pkg')
+        self.assertIn('using alternate address family', result.stdout)
+        self.assertEqual((self.root / 'usr/share/v6-pkg').read_text(), 'ipv6-fallback')
 
     def test_manifest_empty_depends_sha256_verification(self):
         good_archive = self.cache / 'sha-ok.tar'

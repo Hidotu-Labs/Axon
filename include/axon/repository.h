@@ -73,6 +73,7 @@ typedef struct {
     size_t current_url_idx;
     unsigned int attempts;
     int64_t resume_from;
+    bool ip_fallback;
     char part_path[2048];
     FILE *fp;
     void *easy;
